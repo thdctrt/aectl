@@ -6,6 +6,9 @@ import { aeApp, DEBUG, LIB, RUN_TIMEOUT, SNAP_TIMEOUT, WORK } from "./env.ts";
 import { prep } from "./lint.ts";
 import { err, exists, jsstr, need, run, sleep } from "./util.ts";
 
+/** Seconds osascript waits for DoScriptFile before leaving the rest of the wait to the log poll. */
+const EVENT_TIMEOUT = 10;
+
 export function aeRunning(): boolean {
   const r = run("osascript", ["-e", `application "${aeApp()}" is running`]);
   return r.stdout.trim() === "true";
@@ -101,13 +104,16 @@ export async function runJsx(user: string, log: string, o: RunOptions): Promise<
   mkdirSync(path.dirname(log), { recursive: true });
   rmSync(log, { force: true });
   rmSync(log + ".part", { force: true });
-  const r = run("osascript", ["-e", "on run argv", "-e", `tell application "${aeApp()}" to DoScriptFile (item 1 of argv)`, "-e", "end run", combined]);
-  if (r.status !== 0) {
+  const timeout = o.timeout ?? RUN_TIMEOUT;
+  const start = Date.now();
+  // DoScriptFile returns when the script ends, but an Apple event gives up after its timeout (2 min by default) while
+  // AE carries on with the script: a long render would be reported as failed. So the event waits briefly, and a
+  // timed-out event (-1712) only means the script is still running: the log, polled below, says when it is done.
+  const r = run("osascript", ["-e", "on run argv", "-e", `with timeout of ${EVENT_TIMEOUT} seconds`, "-e", `tell application "${aeApp()}" to DoScriptFile (item 1 of argv)`, "-e", "end timeout", "-e", "end run", combined]);
+  if (r.status !== 0 && !/\(-1712\)/.test(r.stderr)) {
     err(`ae: osascript failed: ${(r.stdout + r.stderr).trim()}`);
     return 3;
   }
-  const timeout = o.timeout ?? RUN_TIMEOUT;
-  const start = Date.now();
   let warned = false;
   while (!exists(log)) {
     const waited = (Date.now() - start) / 1000;

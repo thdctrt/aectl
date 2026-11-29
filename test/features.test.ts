@@ -187,3 +187,28 @@ describe("mcp", () => {
     }
   });
 });
+
+describe("long scripts", () => {
+  it("keep waiting for the log when the Apple event times out (-1712) while AE carries on", () => {
+    // the fake AE writes the log a second after osascript gave up, as AE does with a long render
+    const bin = tmp();
+    const fake = [
+      "#!/bin/sh",
+      'case "$*" in *"is running"*) echo true; exit 0;; esac',
+      'for a; do last="$a"; done',
+      `log=$(sed -n 's/.*AE\\._begin("\\([^"]*\\)".*/\\1/p' "$last" | head -n 1)`,
+      '(sleep 1; printf "slow\\n" > "$log") &',
+      'echo "execution error: AE got an error: AppleEvent timed out. (-1712)" >&2',
+      "exit 1",
+    ].join("\n");
+    writeFileSync(path.join(bin, "osascript"), fake + "\n");
+    chmodSync(path.join(bin, "osascript"), 0o755);
+    const r = spawnSync(path.join(ROOT, "ae"), ["eval", "1", "--ro"], {
+      encoding: "utf8",
+      env: { ...process.env, AE_APP: "No Such After Effects 2099", AE_TMP: tmp(), PATH: bin + path.delimiter + process.env.PATH },
+    });
+    expect(r.stderr).not.toContain("osascript failed");
+    expect(r.stdout).toBe("slow\n");
+    expect(r.status).toBe(0);
+  }, 20000);
+});

@@ -6758,6 +6758,7 @@ function evalScript(code) {
 }
 
 // src/runner.ts
+var EVENT_TIMEOUT = 10;
 function aeRunning() {
   const r = run("osascript", ["-e", `application "${aeApp()}" is running`]);
   return r.stdout.trim() === "true";
@@ -6831,13 +6832,13 @@ ${after}AE._end();
   mkdirSync(path4.dirname(log), { recursive: true });
   rmSync(log, { force: true });
   rmSync(log + ".part", { force: true });
-  const r = run("osascript", ["-e", "on run argv", "-e", `tell application "${aeApp()}" to DoScriptFile (item 1 of argv)`, "-e", "end run", combined]);
-  if (r.status !== 0) {
+  const timeout = o.timeout ?? RUN_TIMEOUT;
+  const start = Date.now();
+  const r = run("osascript", ["-e", "on run argv", "-e", `with timeout of ${EVENT_TIMEOUT} seconds`, "-e", `tell application "${aeApp()}" to DoScriptFile (item 1 of argv)`, "-e", "end timeout", "-e", "end run", combined]);
+  if (r.status !== 0 && !/\(-1712\)/.test(r.stderr)) {
     err(`ae: osascript failed: ${(r.stdout + r.stderr).trim()}`);
     return 3;
   }
-  const timeout = o.timeout ?? RUN_TIMEOUT;
-  const start = Date.now();
   let warned = false;
   while (!exists(log)) {
     const waited = (Date.now() - start) / 1e3;
