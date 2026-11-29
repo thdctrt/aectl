@@ -2,12 +2,16 @@
 // osascript, wait for the log the script writes, print it, and wait for any PNGs it queued (saveFrameToPng is async).
 import { closeSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { aeApp, aeRunningHint, DEBUG, LIB, RUN_TIMEOUT, SNAP_TIMEOUT, WORK } from "./env.ts";
+import { aeApp, DEBUG, LIB, RUN_TIMEOUT, SNAP_TIMEOUT, WORK } from "./env.ts";
 import { prep } from "./lint.ts";
 import { err, exists, jsstr, need, run, sleep } from "./util.ts";
 
-/** Seconds osascript waits for DoScriptFile before leaving the rest of the wait to the log poll. */
-const EVENT_TIMEOUT = 10;
+/**
+ * Seconds osascript waits for DoScriptFile. A script that ends sooner behaves as a plain blocking call; a longer one
+ * (a render) makes the event time out while AE carries on, and the log poll takes over. Generous on purpose: the
+ * first run from a new terminal waits for the user to allow it to control AE (macOS Automation prompt).
+ */
+const EVENT_TIMEOUT = 100;
 
 /**
  * Run a script file in AE: one osascript that checks AE is running (an Apple event to an app that is not running would
@@ -32,10 +36,8 @@ function doScript(file: string): string[] {
 }
 
 export function aeRunning(): boolean {
-  // the process list was read to find the app: a "no" from it needs no AppleScript, which asks "Where is <app>?" in
-  // a dialog when that app is not installed
-  if (aeRunningHint() === false) return false;
-  const r = run("osascript", ["-e", `application "${aeApp()}" is running`]);
+  // the app name in the script text: as a variable, a name no app has opens a "Where is <app>?" dialog
+  const r = run("osascript", ["-e", `application "${aeApp().replace(/["\\]/g, "\\$&")}" is running`]);
   return r.stdout.trim() === "true";
 }
 
@@ -107,10 +109,6 @@ export async function runJsx(user: string, log: string, o: RunOptions): Promise<
     err(`ae: ${user} failed the syntax/lint check; not run`);
     return 2;
   }
-  if (aeRunningHint() === false) {
-    err(`ae: '${aeApp()}' is not running`);
-    return 3;
-  }
   const lib = readFileSync(LIB, "utf8");
   const offset = (lib.match(/\n/g)?.length ?? 0) + 1; // combined-file line where the user's line 1 lands
   if (o.diff) for (const f of [o.diff.before, o.diff.after]) rmSync(f, { force: true });
@@ -130,10 +128,8 @@ export async function runJsx(user: string, log: string, o: RunOptions): Promise<
   rmSync(log, { force: true });
   rmSync(log + ".part", { force: true });
   const timeout = o.timeout ?? RUN_TIMEOUT;
-  const start = Date.now();
-  // DoScriptFile returns when the script ends, but an Apple event gives up after its timeout (2 min by default) while
-  // AE carries on with the script: a long render would be reported as failed. So the event waits briefly, and a
-  // timed-out event (-1712) only means the script is still running: the log, polled below, says when it is done.
+  // DoScriptFile returns when the script ends, but an Apple event gives up after its timeout while AE carries on with
+  // the script: a timed-out event (-1712) means "still running", and the log, polled below, says when it is done
   const r = run("osascript", doScript(combined));
   if (r.status === 0 && r.stdout.trim() === "false") {
     err(`ae: '${aeApp()}' is not running`);
@@ -143,11 +139,12 @@ export async function runJsx(user: string, log: string, o: RunOptions): Promise<
     err(`ae: osascript failed: ${(r.stdout + r.stderr).trim()}`);
     return 3;
   }
+  const start = Date.now(); // the timeout counts from here, as when osascript blocked until the script ended
   let warned = false;
   while (!exists(log)) {
     const waited = (Date.now() - start) / 1000;
     if (waited >= timeout) {
-      err(`ae: no log after ${timeout}s (${log}). AE busy, or a modal dialog is open in AE? combined script: ${combined}`);
+      err(`ae: no log after ${timeout}s (${log}). AE busy, a modal dialog open in AE, or a macOS prompt to let this terminal control AE? combined script: ${combined}`);
       return 3;
     }
     if (!warned && waited >= 10) {

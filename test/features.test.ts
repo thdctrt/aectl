@@ -1,7 +1,7 @@
 // Unit tests of the parts of sel/markers/health/graph/effects/run --diff/mcp that run without AE: the diff, the graph
 // maths and chart, the effect search, and the MCP server over stdio.
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { inflateSync } from "node:zlib";
@@ -210,19 +210,4 @@ describe("long scripts", () => {
     expect(r.stdout).toBe("slow\n");
     expect(r.status).toBe(0);
   }, 20000);
-
-  it("does not ask AppleScript when the process list shows no AE (it would ask 'Where is <app>?' for one not installed)", () => {
-    const bin = tmp();
-    const called = path.join(bin, "osascript-called");
-    writeFileSync(path.join(bin, "ps"), "#!/bin/sh\nexit 0\n");
-    writeFileSync(path.join(bin, "osascript"), `#!/bin/sh\ntouch '${called}'\necho true\n`);
-    chmodSync(path.join(bin, "ps"), 0o755);
-    chmodSync(path.join(bin, "osascript"), 0o755);
-    const env: NodeJS.ProcessEnv = { ...process.env, AE_TMP: tmp(), PATH: bin + path.delimiter + process.env.PATH };
-    delete env.AE_APP;
-    const r = spawnSync(path.join(ROOT, "ae"), ["eval", "1", "--ro"], { encoding: "utf8", env });
-    expect(r.status).toBe(3);
-    expect(r.stderr).toContain("is not running");
-    expect(existsSync(called)).toBe(false);
-  });
 });

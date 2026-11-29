@@ -335,19 +335,13 @@ function num(v, dflt) {
   return v && isFinite(n) && n > 0 ? n : dflt;
 }
 var app;
-var seenRunning;
 function aeApp() {
   if (app === void 0) app = process.env.AE_APP || detectApp() || "Adobe After Effects 2026";
   return app;
 }
-function aeRunningHint() {
-  aeApp();
-  return seenRunning;
-}
 function detectApp() {
   const ps = run("ps", ["-axo", "comm="]);
   const line = ps.stdout.split("\n").find((l) => l.endsWith("/Contents/MacOS/After Effects"));
-  seenRunning = !!line;
   if (line) return path2.basename(line.slice(0, line.indexOf(".app/Contents/MacOS/")));
   const found = [];
   let dirs = [];
@@ -6794,7 +6788,7 @@ function evalScript(code) {
 }
 
 // src/runner.ts
-var EVENT_TIMEOUT = 10;
+var EVENT_TIMEOUT = 100;
 function doScript(file) {
   const lines = [
     "on run argv",
@@ -6810,8 +6804,7 @@ function doScript(file) {
   return [...lines.flatMap((l) => ["-e", l]), file, aeApp()];
 }
 function aeRunning() {
-  if (aeRunningHint() === false) return false;
-  const r = run("osascript", ["-e", `application "${aeApp()}" is running`]);
+  const r = run("osascript", ["-e", `application "${aeApp().replace(/["\\]/g, "\\$&")}" is running`]);
   return r.stdout.trim() === "true";
 }
 function pngDone(p) {
@@ -6862,10 +6855,6 @@ async function runJsx(user, log, o) {
     err(`ae: ${user} failed the syntax/lint check; not run`);
     return 2;
   }
-  if (aeRunningHint() === false) {
-    err(`ae: '${aeApp()}' is not running`);
-    return 3;
-  }
   const lib = readFileSync2(LIB, "utf8");
   const offset2 = (lib.match(/\n/g)?.length ?? 0) + 1;
   if (o.diff) for (const f of [o.diff.before, o.diff.after]) rmSync(f, { force: true });
@@ -6884,7 +6873,6 @@ ${after}AE._end();
   rmSync(log, { force: true });
   rmSync(log + ".part", { force: true });
   const timeout = o.timeout ?? RUN_TIMEOUT;
-  const start = Date.now();
   const r = run("osascript", doScript(combined));
   if (r.status === 0 && r.stdout.trim() === "false") {
     err(`ae: '${aeApp()}' is not running`);
@@ -6894,11 +6882,12 @@ ${after}AE._end();
     err(`ae: osascript failed: ${(r.stdout + r.stderr).trim()}`);
     return 3;
   }
+  const start = Date.now();
   let warned = false;
   while (!exists(log)) {
     const waited = (Date.now() - start) / 1e3;
     if (waited >= timeout) {
-      err(`ae: no log after ${timeout}s (${log}). AE busy, or a modal dialog is open in AE? combined script: ${combined}`);
+      err(`ae: no log after ${timeout}s (${log}). AE busy, a modal dialog open in AE, or a macOS prompt to let this terminal control AE? combined script: ${combined}`);
       return 3;
     }
     if (!warned && waited >= 10) {
@@ -7355,14 +7344,13 @@ function fpsArg(fps) {
 async function snapMaster(comp, file, span, res, timeout) {
   const dir = path6.join(WORK, "export", "quick");
   mkdirSync3(dir, { recursive: true });
-  for (const f of readdirSync2(dir)) if (/^q_f\d+\.png$/.test(f)) rmSync2(path6.join(dir, f), { force: true });
-  const range = span.from !== void 0 || span.to !== void 0 ? `a = ${span.from ?? 0}; b = ${span.to === void 0 ? "Math.round(c.duration / fd) - 1" : span.to};` : span.full ? "a = 0; b = Math.round(c.duration / fd) - 1;" : "a = Math.round(c.workAreaStart / fd); b = Math.round((c.workAreaStart + c.workAreaDuration) / fd) - 1;";
-  const head = `var c = AE.comp(${jsstr(comp)}), fd = c.frameDuration, a, b;
-${range}
-if (b < a) { throw new Error("export: empty frame range " + a + ".." + b); }
-var n = Math.round(c.duration / fd);
-if (a < 0 || b >= n) { throw new Error("export: frames " + a + ".." + b + " outside '" + c.name + "' (0.." + (n - 1) + ")"); }
-log("RANGE " + a + " " + b + " " + c.frameRate);
+  const clean = () => {
+    for (const f of readdirSync2(dir)) if (/^q_f\d+\.png$/.test(f)) rmSync2(path6.join(dir, f), { force: true });
+  };
+  clean();
+  const rangeOpts = [span.full ? "full: true" : "", span.from !== void 0 ? `from: ${span.from}` : "", span.to !== void 0 ? `to: ${span.to}` : ""].filter(Boolean).join(", ");
+  const head = `var c = AE.comp(${jsstr(comp)}), r = AE.frameRange(c, {${rangeOpts}});
+log("RANGE " + r[0] + " " + r[1] + " " + c.frameRate);
 `;
   const r0 = await runSnippet("export", "quick", head, { undo: false, label: "ae export", quiet: true });
   if (r0.code) return r0.code;
@@ -7371,42 +7359,72 @@ log("RANGE " + a + " " + b + " " + c.frameRate);
     err(`ae: could not read the frame range (log: ${r0.log})`);
     return 1;
   }
+  const deadline = timeout === void 0 ? Infinity : Date.now() + timeout * 1e3;
+  const chunkTimeout = () => timeout === void 0 ? Math.max(SNAP_TIMEOUT, 600) : Math.max(1, (deadline - Date.now()) / 1e3);
   const ff = spawn2("ffmpeg", ["-v", "error", "-y", "-f", "image2pipe", "-c:v", "png", "-framerate", fpsArg(fps), "-i", "-", "-c:v", "png", "-pix_fmt", "rgba", file], { stdio: ["pipe", "ignore", "inherit"] });
+  let exited = false;
   const finished = new Promise((resolve) => {
     ff.on("error", () => resolve(-1));
     ff.on("close", (code) => resolve(code ?? -1));
+  }).then((code) => {
+    exited = true;
+    return code;
   });
   ff.stdin.on("error", () => {
   });
-  const stop = async (code) => {
+  const stop = async () => {
     ff.kill("SIGKILL");
     ff.stdin.destroy();
     await finished;
-    rmSync2(file, { force: true });
-    for (const f of readdirSync2(dir)) if (/^q_f\d+\.png$/.test(f)) rmSync2(path6.join(dir, f), { force: true });
-    return code;
+    try {
+      rmSync2(file, { force: true });
+      clean();
+    } catch {
+    }
   };
   let n = 0;
-  for (let from = a; from <= b; from += QUICK_CHUNK) {
-    const to = Math.min(b, from + QUICK_CHUNK - 1);
-    const code = `var c = AE.comp(${jsstr(comp)}), fr = [];
+  try {
+    for (let from = a; from <= b; from += QUICK_CHUNK) {
+      const to = Math.min(b, from + QUICK_CHUNK - 1);
+      if (exited) break;
+      if (Date.now() >= deadline) {
+        err(`ae: timeout: ${n} of ${b - a + 1} frames after ${timeout}s`);
+        await stop();
+        return 3;
+      }
+      const code = `var fr = [];
 for (var f = ${from}; f <= ${to}; f++) { fr.push(f); }
-AE.snap(c, fr, ${jsstr(dir)}, "q", ${jsstr(res)});
+AE.snap(${jsstr(comp)}, fr, ${jsstr(dir)}, "q", ${jsstr(res)});
 `;
-    const r = await runSnippet("export", "quick", code, { undo: false, label: "ae export", quiet: true, snapTimeout: timeout ?? Math.max(SNAP_TIMEOUT, 600) });
-    if (r.code) return stop(r.code);
-    const pngs = readLog(r.log).split("\n").filter((l) => l.startsWith("PNG ")).map((l) => l.slice(4));
-    if (pngs.length !== to - from + 1) {
-      err(`ae: frames ${from}..${to}: ${pngs.length} came back (log: ${r.log})`);
-      return stop(1);
+      const r = await runSnippet("export", "quick", code, { undo: false, label: "ae export", quiet: true, snapTimeout: chunkTimeout() });
+      if (r.code) {
+        await stop();
+        return r.code;
+      }
+      const pngs = readLog(r.log).split("\n").filter((l) => l.startsWith("PNG ")).map((l) => l.slice(4));
+      if (pngs.length !== to - from + 1) {
+        err(`ae: frames ${from}..${to}: ${pngs.length} came back (log: ${r.log})`);
+        await stop();
+        return 1;
+      }
+      for (const png of pngs) {
+        if (exited) break;
+        if (!ff.stdin.write(readFileSync3(png))) await Promise.race([once(ff.stdin, "drain").catch(() => {
+        }), finished]);
+        rmSync2(png, { force: true });
+      }
+      if (exited) break;
+      n += pngs.length;
+      if (b - a + 1 > QUICK_CHUNK) err(`ae: ${n} of ${b - a + 1} frames`);
     }
-    for (const png of pngs) {
-      if (!ff.stdin.write(readFileSync3(png))) await Promise.race([once(ff.stdin, "drain").catch(() => {
-      }), finished]);
-      rmSync2(png, { force: true });
-    }
-    n += pngs.length;
-    if (b - a + 1 > QUICK_CHUNK) err(`ae: ${n} of ${b - a + 1} frames`);
+  } catch (e) {
+    await stop();
+    throw e;
+  }
+  if (exited && n < b - a + 1) {
+    err(`ae: ffmpeg stopped after ${n} of ${b - a + 1} frames`);
+    await stop();
+    return 1;
   }
   ff.stdin.end();
   if (await finished !== 0 || !isFile(file)) {

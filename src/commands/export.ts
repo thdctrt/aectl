@@ -132,19 +132,12 @@ export function fpsArg(fps: number): string {
 async function snapMaster(comp: string, file: string, span: { full: boolean; from?: number; to?: number }, res: string, timeout?: number): Promise<string | number> {
   const dir = path.join(WORK, "export", "quick");
   mkdirSync(dir, { recursive: true });
-  for (const f of readdirSync(dir)) if (/^q_f\d+\.png$/.test(f)) rmSync(path.join(dir, f), { force: true });
-  const range =
-    span.from !== undefined || span.to !== undefined
-      ? `a = ${span.from ?? 0}; b = ${span.to === undefined ? "Math.round(c.duration / fd) - 1" : span.to};`
-      : span.full
-        ? "a = 0; b = Math.round(c.duration / fd) - 1;"
-        : "a = Math.round(c.workAreaStart / fd); b = Math.round((c.workAreaStart + c.workAreaDuration) / fd) - 1;";
-  const head =
-    `var c = AE.comp(${jsstr(comp)}), fd = c.frameDuration, a, b;\n${range}\n` +
-    `if (b < a) { throw new Error("export: empty frame range " + a + ".." + b); }\n` +
-    `var n = Math.round(c.duration / fd);\n` +
-    `if (a < 0 || b >= n) { throw new Error("export: frames " + a + ".." + b + " outside '" + c.name + "' (0.." + (n - 1) + ")"); }\n` +
-    `log("RANGE " + a + " " + b + " " + c.frameRate);\n`;
+  const clean = () => {
+    for (const f of readdirSync(dir)) if (/^q_f\d+\.png$/.test(f)) rmSync(path.join(dir, f), { force: true });
+  };
+  clean();
+  const rangeOpts = [span.full ? "full: true" : "", span.from !== undefined ? `from: ${span.from}` : "", span.to !== undefined ? `to: ${span.to}` : ""].filter(Boolean).join(", ");
+  const head = `var c = AE.comp(${jsstr(comp)}), r = AE.frameRange(c, {${rangeOpts}});\nlog("RANGE " + r[0] + " " + r[1] + " " + c.frameRate);\n`;
   const r0 = await runSnippet("export", "quick", head, { undo: false, label: "ae export", quiet: true });
   if (r0.code) return r0.code;
   const [a, b, fps] = (readLog(r0.log).split("\n").find((l) => l.startsWith("RANGE ")) ?? "").slice(6).split(" ").map(Number);
@@ -152,38 +145,70 @@ async function snapMaster(comp: string, file: string, span: { full: boolean; fro
     err(`ae: could not read the frame range (log: ${r0.log})`);
     return 1;
   }
+  // --timeout bounds the whole export; without it, each chunk may take up to the snap timeout (a stalled AE)
+  const deadline = timeout === undefined ? Infinity : Date.now() + timeout * 1000;
+  const chunkTimeout = () => (timeout === undefined ? Math.max(SNAP_TIMEOUT, 600) : Math.max(1, (deadline - Date.now()) / 1000));
 
   const ff = spawn("ffmpeg", ["-v", "error", "-y", "-f", "image2pipe", "-c:v", "png", "-framerate", fpsArg(fps), "-i", "-", "-c:v", "png", "-pix_fmt", "rgba", file], { stdio: ["pipe", "ignore", "inherit"] });
+  let exited = false;
   const finished = new Promise<number>((resolve) => {
     ff.on("error", () => resolve(-1));
     ff.on("close", (code) => resolve(code ?? -1));
+  }).then((code) => {
+    exited = true;
+    return code;
   });
   ff.stdin.on("error", () => {}); // ffmpeg quit early: its exit status reports it
-  const stop = async (code: number) => {
+  const stop = async () => {
     ff.kill("SIGKILL"); // before closing its input, or it reports an empty file
     ff.stdin.destroy();
     await finished;
-    rmSync(file, { force: true });
-    for (const f of readdirSync(dir)) if (/^q_f\d+\.png$/.test(f)) rmSync(path.join(dir, f), { force: true });
-    return code;
+    try {
+      rmSync(file, { force: true });
+      clean();
+    } catch {
+      // cleaning up must not hide why the export stopped
+    }
   };
   let n = 0;
-  for (let from = a; from <= b; from += QUICK_CHUNK) {
-    const to = Math.min(b, from + QUICK_CHUNK - 1);
-    const code = `var c = AE.comp(${jsstr(comp)}), fr = [];\nfor (var f = ${from}; f <= ${to}; f++) { fr.push(f); }\nAE.snap(c, fr, ${jsstr(dir)}, "q", ${jsstr(res)});\n`;
-    const r = await runSnippet("export", "quick", code, { undo: false, label: "ae export", quiet: true, snapTimeout: timeout ?? Math.max(SNAP_TIMEOUT, 600) });
-    if (r.code) return stop(r.code);
-    const pngs = readLog(r.log).split("\n").filter((l) => l.startsWith("PNG ")).map((l) => l.slice(4));
-    if (pngs.length !== to - from + 1) {
-      err(`ae: frames ${from}..${to}: ${pngs.length} came back (log: ${r.log})`);
-      return stop(1);
+  try {
+    for (let from = a; from <= b; from += QUICK_CHUNK) {
+      const to = Math.min(b, from + QUICK_CHUNK - 1);
+      if (exited) break; // ffmpeg gave up (bad output path, full disk): reported below, without snapping the rest
+      if (Date.now() >= deadline) {
+        err(`ae: timeout: ${n} of ${b - a + 1} frames after ${timeout}s`);
+        await stop();
+        return 3;
+      }
+      const code = `var fr = [];\nfor (var f = ${from}; f <= ${to}; f++) { fr.push(f); }\nAE.snap(${jsstr(comp)}, fr, ${jsstr(dir)}, "q", ${jsstr(res)});\n`;
+      const r = await runSnippet("export", "quick", code, { undo: false, label: "ae export", quiet: true, snapTimeout: chunkTimeout() });
+      if (r.code) {
+        await stop();
+        return r.code;
+      }
+      const pngs = readLog(r.log).split("\n").filter((l) => l.startsWith("PNG ")).map((l) => l.slice(4));
+      if (pngs.length !== to - from + 1) {
+        err(`ae: frames ${from}..${to}: ${pngs.length} came back (log: ${r.log})`);
+        await stop();
+        return 1;
+      }
+      for (const png of pngs) {
+        if (exited) break;
+        if (!ff.stdin.write(readFileSync(png))) await Promise.race([once(ff.stdin, "drain").catch(() => {}), finished]);
+        rmSync(png, { force: true });
+      }
+      if (exited) break;
+      n += pngs.length;
+      if (b - a + 1 > QUICK_CHUNK) err(`ae: ${n} of ${b - a + 1} frames`);
     }
-    for (const png of pngs) {
-      if (!ff.stdin.write(readFileSync(png))) await Promise.race([once(ff.stdin, "drain").catch(() => {}), finished]);
-      rmSync(png, { force: true });
-    }
-    n += pngs.length;
-    if (b - a + 1 > QUICK_CHUNK) err(`ae: ${n} of ${b - a + 1} frames`);
+  } catch (e) {
+    await stop(); // a live ffmpeg waiting on its input would keep the process from exiting
+    throw e;
+  }
+  if (exited && n < b - a + 1) {
+    err(`ae: ffmpeg stopped after ${n} of ${b - a + 1} frames`);
+    await stop();
+    return 1;
   }
   ff.stdin.end();
   if ((await finished) !== 0 || !isFile(file)) {

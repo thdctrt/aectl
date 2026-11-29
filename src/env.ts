@@ -21,26 +21,15 @@ function num(v: string | undefined, dflt: number): number {
 }
 
 let app: string | undefined;
-let seenRunning: boolean | undefined;
 /** AE app name: $AE_APP, else the running instance, else the newest one installed in /Applications. */
 export function aeApp(): string {
   if (app === undefined) app = process.env.AE_APP || detectApp() || "Adobe After Effects 2026";
   return app;
 }
 
-/**
- * Whether AE is running, as far as finding the app name already showed: true or false when it looked at the running
- * processes, undefined when $AE_APP named the app (then only AppleScript can tell).
- */
-export function aeRunningHint(): boolean | undefined {
-  aeApp();
-  return seenRunning;
-}
-
 function detectApp(): string {
   const ps = run("ps", ["-axo", "comm="]);
   const line = ps.stdout.split("\n").find((l) => l.endsWith("/Contents/MacOS/After Effects"));
-  seenRunning = !!line;
   if (line) return path.basename(line.slice(0, line.indexOf(".app/Contents/MacOS/")));
   const found: string[] = [];
   let dirs: string[] = [];

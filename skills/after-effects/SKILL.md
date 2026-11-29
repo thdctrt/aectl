@@ -259,6 +259,8 @@ name or numeric id.
   {regex, scopes, comp})` are `ae health` and `ae find`. `AE.graphData(prop, fromF?, toF?, step?)` is the data behind `ae graph`.
 - `AE.bounds(layer, frame?)` returns `[left, top, right, bottom]` in comp pixels (real text/shape extents, through
   parents; matches what `ae measure` finds in a snap); null for 3D layers, cameras, lights and nulls.
+- `AE.frameRange(comp, {from, to, full}?)` returns `[from, to]` comp frames (inclusive): `from`/`to` (a missing end
+  is the comp's start/end), the whole comp with `full`, else the work area. Throws when empty or outside the comp.
 - `AE.snap(comp, frames[], outDir?, prefix?, res?)` queues PNGs, logs `PNG <path>` and returns the paths.
   `res` is `"full"|"half"|"third"|"quarter"`, 1–4, `[x,y]`, or null (keep).
 - `AE.render(comp, path, {kind, full, from, to, ame})` renders through the render queue and returns the file:

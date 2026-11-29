@@ -1694,6 +1694,27 @@ var AE = (function () {
         return out.join("\n");
     };
 
+    // ------------------------------------------------------------------ frame ranges
+    // Comp frames [from, to] (both inclusive) of o.from/o.to (a missing end: the comp's start or end), the whole comp
+    // with o.full, else the work area. Throws when the range is empty or reaches outside the comp.
+    A.frameRange = function (comp, o) {
+        comp = A.comp(comp);
+        o = o || {};
+        var fd = comp.frameDuration, n = Math.round(comp.duration / fd), a, b;
+        if (o.from !== undefined || o.to !== undefined) {
+            a = o.from !== undefined ? o.from : 0;
+            b = o.to !== undefined ? o.to : n - 1;
+        } else if (o.full) {
+            a = 0; b = n - 1;
+        } else {
+            a = Math.round(comp.workAreaStart / fd);
+            b = Math.round((comp.workAreaStart + comp.workAreaDuration) / fd) - 1;
+        }
+        if (b < a) { throw new Error("frameRange: empty range " + a + ".." + b); }
+        if (a < 0 || b >= n) { throw new Error("frameRange: frames " + a + ".." + b + " outside '" + comp.name + "' (0.." + (n - 1) + ")"); }
+        return [a, b];
+    };
+
     // ------------------------------------------------------------------ snapshots
     // Queue PNG renders of comp frames. ASYNC in AE 2026: files appear seconds after the script ends.
     // Logs "PNG <path>" per frame; `ae run` waits for those files. res: 1|2|3|4|"full"|"half"|[x,y]|null(keep).
