@@ -1701,9 +1701,14 @@ var AE = (function () {
         comp = A.comp(comp);
         o = o || {};
         var fd = comp.frameDuration, n = Math.round(comp.duration / fd), a, b;
+        var num = function (v, name) {
+            var x = Number(v);
+            if (isNaN(x) || Math.round(x) !== x) { throw new Error("frameRange: " + name + " must be a whole frame number, got '" + v + "'"); }
+            return x;
+        };
         if (o.from !== undefined || o.to !== undefined) {
-            a = o.from !== undefined ? o.from : 0;
-            b = o.to !== undefined ? o.to : n - 1;
+            a = o.from !== undefined ? num(o.from, "from") : 0;
+            b = o.to !== undefined ? num(o.to, "to") : n - 1;
         } else if (o.full) {
             a = 0; b = n - 1;
         } else {

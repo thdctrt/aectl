@@ -138,16 +138,16 @@ async function snapMaster(comp: string, file: string, span: { full: boolean; fro
   clean();
   const rangeOpts = [span.full ? "full: true" : "", span.from !== undefined ? `from: ${span.from}` : "", span.to !== undefined ? `to: ${span.to}` : ""].filter(Boolean).join(", ");
   const head = `var c = AE.comp(${jsstr(comp)}), r = AE.frameRange(c, {${rangeOpts}});\nlog("RANGE " + r[0] + " " + r[1] + " " + c.frameRate);\n`;
-  const r0 = await runSnippet("export", "quick", head, { undo: false, label: "ae export", quiet: true });
+  // --timeout bounds the whole export (the log waits and the PNG waits); without it, each step gets the usual timeouts
+  const deadline = timeout === undefined ? Infinity : Date.now() + timeout * 1000;
+  const left = () => Math.max(1, (deadline - Date.now()) / 1000);
+  const r0 = await runSnippet("export", "quick", head, { undo: false, label: "ae export", quiet: true, timeout: timeout === undefined ? undefined : left() });
   if (r0.code) return r0.code;
   const [a, b, fps] = (readLog(r0.log).split("\n").find((l) => l.startsWith("RANGE ")) ?? "").slice(6).split(" ").map(Number);
   if (!(fps > 0) || !(b >= a)) {
     err(`ae: could not read the frame range (log: ${r0.log})`);
     return 1;
   }
-  // --timeout bounds the whole export; without it, each chunk may take up to the snap timeout (a stalled AE)
-  const deadline = timeout === undefined ? Infinity : Date.now() + timeout * 1000;
-  const chunkTimeout = () => (timeout === undefined ? Math.max(SNAP_TIMEOUT, 600) : Math.max(1, (deadline - Date.now()) / 1000));
 
   const ff = spawn("ffmpeg", ["-v", "error", "-y", "-f", "image2pipe", "-c:v", "png", "-framerate", fpsArg(fps), "-i", "-", "-c:v", "png", "-pix_fmt", "rgba", file], { stdio: ["pipe", "ignore", "inherit"] });
   let exited = false;
@@ -181,7 +181,7 @@ async function snapMaster(comp: string, file: string, span: { full: boolean; fro
         return 3;
       }
       const code = `var fr = [];\nfor (var f = ${from}; f <= ${to}; f++) { fr.push(f); }\nAE.snap(${jsstr(comp)}, fr, ${jsstr(dir)}, "q", ${jsstr(res)});\n`;
-      const r = await runSnippet("export", "quick", code, { undo: false, label: "ae export", quiet: true, snapTimeout: chunkTimeout() });
+      const r = await runSnippet("export", "quick", code, { undo: false, label: "ae export", quiet: true, ...(timeout === undefined ? { snapTimeout: Math.max(SNAP_TIMEOUT, 600) } : { timeout: left(), snapTimeout: left() }) });
       if (r.code) {
         await stop();
         return r.code;
@@ -213,6 +213,7 @@ async function snapMaster(comp: string, file: string, span: { full: boolean; fro
   ff.stdin.end();
   if ((await finished) !== 0 || !isFile(file)) {
     err(`ae: ffmpeg could not join the ${n} frames`);
+    await stop();
     return 1;
   }
   err(`ae: ${n} frames at ${+fps.toFixed(3)} fps`);

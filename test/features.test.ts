@@ -210,4 +210,31 @@ describe("long scripts", () => {
     expect(r.stdout).toBe("slow\n");
     expect(r.status).toBe(0);
   }, 20000);
+
+  const fakeOsa = (body: string) => {
+    const bin = tmp();
+    writeFileSync(path.join(bin, "osascript"), "#!/bin/sh\n" + body + "\n");
+    chmodSync(path.join(bin, "osascript"), 0o755);
+    return { bin, env: { ...process.env, AE_APP: "No Such After Effects 2099", AE_TMP: tmp(), PATH: bin + path.delimiter + process.env.PATH } };
+  };
+
+  it("names the app in the script text (as a variable, a missing app opens a 'Where is ...?' dialog)", () => {
+    const { bin, env } = fakeOsa(`printf '%s\\n' "$@" > "${"$"}{0%/*}/argv"; echo false`);
+    const r = spawnSync(path.join(ROOT, "ae"), ["eval", "1", "--ro"], { encoding: "utf8", env });
+    expect(r.status).toBe(3);
+    expect(r.stderr).toContain("is not running");
+    const argv = readFileSync(path.join(bin, "argv"), "utf8");
+    expect(argv).toContain('if application "No Such After Effects 2099" is running then');
+    expect(argv).not.toMatch(/application \(?(item|appName)[^\n]* is running/); // the check; the tell after it may use a variable
+  });
+
+  it("times out on schedule while osascript is still waiting for AE", () => {
+    const { env } = fakeOsa("exec sleep 30");
+    const t = Date.now();
+    const r = spawnSync(path.join(ROOT, "ae"), ["eval", "1", "--ro"], { encoding: "utf8", env: { ...env, AE_TIMEOUT: "1" } });
+    expect(r.status).toBe(3);
+    expect(r.stderr).toContain("no log after 1s");
+    expect(Date.now() - t).toBeLessThan(10000);
+  }, 20000);
 });
+

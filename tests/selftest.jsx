@@ -115,14 +115,17 @@ AE.run("aetools test", function (log) {
     log("--- dump of __aetools_test:");
     log(AE.dump(c, { depth: 1 }));
     var wa = [c.workAreaStart, c.workAreaDuration];
-    c.workAreaStart = 1; c.workAreaDuration = 2;
+    c.workAreaDuration = 2; c.workAreaStart = 1;   // shrink first: start + duration must stay inside the comp
     var fr1 = AE.frameRange(c), fr2 = AE.frameRange(c, { full: true }), fr3 = AE.frameRange(c, { from: 5 }), fr4 = AE.frameRange(c, { to: 9 });
-    c.workAreaStart = wa[0]; c.workAreaDuration = wa[1];
+    c.workAreaStart = wa[0]; c.workAreaDuration = wa[1];   // start first, for the same reason
     var frErr = "";
     try { AE.frameRange(c, { from: 240, to: 250 }); } catch (e) { frErr = e.message; }
+    var fr5 = AE.frameRange(c, { from: "5", to: "40" }), frBad = "";
+    try { AE.frameRange(c, { from: "x" }); } catch (e2) { frBad = e2.message; }
     check("frameRange: work area, full, open ends, outside the comp",
-        fr1.join() === "25,74" && fr2.join() === "0,249" && fr3.join() === "5,249" && fr4.join() === "0,9" && frErr.indexOf("outside") >= 0,
-        [fr1, fr2, fr3, fr4, frErr]);
+        fr1.join() === "25,74" && fr2.join() === "0,249" && fr3.join() === "5,249" && fr4.join() === "0,9" && frErr.indexOf("outside") >= 0 &&
+        fr5.join() === "5,40" && frBad.indexOf("whole") >= 0,
+        [fr1, fr2, fr3, fr4, frErr, fr5, frBad]);
     var pngs = AE.snap(c, [0, 30, 60], AE.tmp + "/selftest", "selftest", "half");
     check("snap queued (ae run waits for the files)", pngs.length === 3, pngs[0]);
 

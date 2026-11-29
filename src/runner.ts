@@ -1,5 +1,6 @@
 // Running ExtendScript in AE: build <WORK>/run/<name>.combined.jsx (lib + wrapper + user code), hand it to AE through
 // osascript, wait for the log the script writes, print it, and wait for any PNGs it queued (saveFrameToPng is async).
+import { spawn } from "node:child_process";
 import { closeSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { aeApp, DEBUG, LIB, RUN_TIMEOUT, SNAP_TIMEOUT, WORK } from "./env.ts";
@@ -7,9 +8,9 @@ import { prep } from "./lint.ts";
 import { err, exists, jsstr, need, run, sleep } from "./util.ts";
 
 /**
- * Seconds osascript waits for DoScriptFile. A script that ends sooner behaves as a plain blocking call; a longer one
- * (a render) makes the event time out while AE carries on, and the log poll takes over. Generous on purpose: the
- * first run from a new terminal waits for the user to allow it to control AE (macOS Automation prompt).
+ * Seconds osascript waits for DoScriptFile. It runs alongside the log poll, which decides when the script is done
+ * or too late, so this only needs to outlast the macOS Automation prompt of a first run from a new terminal: an
+ * event that times out (-1712) leaves AE running the script.
  */
 const EVENT_TIMEOUT = 100;
 
@@ -71,7 +72,7 @@ export async function waitPngs(timeoutSec: number, paths: string[]): Promise<num
       return 0;
     }
     if (Date.now() - start >= timeoutSec * 1000) {
-      err(`ae: timeout: ${missing.length} of ${paths.length} PNG(s) still missing after ${timeoutSec}s:`);
+      err(`ae: timeout: ${missing.length} of ${paths.length} PNG(s) still missing after ${+timeoutSec.toFixed(1)}s:`);
       for (const p of missing) err("  " + p);
       return 3;
     }
@@ -128,30 +129,53 @@ export async function runJsx(user: string, log: string, o: RunOptions): Promise<
   rmSync(log, { force: true });
   rmSync(log + ".part", { force: true });
   const timeout = o.timeout ?? RUN_TIMEOUT;
-  // DoScriptFile returns when the script ends, but an Apple event gives up after its timeout while AE carries on with
-  // the script: a timed-out event (-1712) means "still running", and the log, polled below, says when it is done
-  const r = run("osascript", doScript(combined));
-  if (r.status === 0 && r.stdout.trim() === "false") {
-    err(`ae: '${aeApp()}' is not running`);
-    return 3;
-  }
-  if (r.status !== 0 && !/\(-1712\)/.test(r.stderr)) {
-    err(`ae: osascript failed: ${(r.stdout + r.stderr).trim()}`);
-    return 3;
-  }
-  const start = Date.now(); // the timeout counts from here, as when osascript blocked until the script ended
+  // osascript returns when the script ends, when AE is not running ("false"), or when its event times out (-1712)
+  // while AE carries on. It runs in the background: the log says when the script is done, and the timeout counts
+  // from here whatever osascript is doing.
+  const start = Date.now();
+  const osa = spawn("osascript", doScript(combined), { stdio: ["ignore", "pipe", "pipe"] });
+  let osaOut = "";
+  let osaErr = "";
+  let osaStatus: number | null = null;
+  osa.stdout.on("data", (d) => (osaOut += d));
+  osa.stderr.on("data", (d) => (osaErr += d));
+  osa.on("error", (e) => {
+    osaErr += e.message;
+    osaStatus = -1;
+  });
+  osa.on("close", (code) => (osaStatus = code ?? -1));
   let warned = false;
-  while (!exists(log)) {
-    const waited = (Date.now() - start) / 1000;
-    if (waited >= timeout) {
-      err(`ae: no log after ${timeout}s (${log}). AE busy, a modal dialog open in AE, or a macOS prompt to let this terminal control AE? combined script: ${combined}`);
-      return 3;
+  try {
+    while (!exists(log)) {
+      if (osaStatus !== null) {
+        if (osaStatus === 0 && osaOut.trim() === "false") {
+          err(`ae: '${aeApp()}' is not running`);
+          return 3;
+        }
+        if (osaStatus !== 0 && !/\(-1712\)/.test(osaErr)) {
+          err(`ae: osascript failed: ${(osaOut + osaErr).trim()}`);
+          return 3;
+        }
+      }
+      const waited = (Date.now() - start) / 1000;
+      if (waited >= timeout) {
+        err(`ae: no log after ${+timeout.toFixed(1)}s (${log}). AE busy, a modal dialog open in AE, or a macOS prompt to let this terminal control AE? combined script: ${combined}`);
+        return 3;
+      }
+      if (!warned && waited >= 10) {
+        err("ae: waiting for AE...");
+        warned = true;
+      }
+      await sleep(osaStatus === null ? 20 : 200); // osascript usually returns with the log already written
     }
-    if (!warned && waited >= 10) {
-      err("ae: waiting for AE...");
-      warned = true;
+  } finally {
+    if (osaStatus === null) {
+      // the script is done or given up on; AE does not need osascript for either, and its pipes must not keep us alive
+      osa.kill();
+      osa.stdout.destroy();
+      osa.stderr.destroy();
+      osa.unref();
     }
-    await sleep(200);
   }
   const text = readFileSync(log, "utf8");
   const lines = text.split("\n");
