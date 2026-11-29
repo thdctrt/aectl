@@ -6793,7 +6793,7 @@ async function waitPngs(timeoutSec, paths) {
       for (const p of missing) err("  " + p);
       return 3;
     }
-    await sleep(300);
+    await sleep(50);
   }
 }
 async function runJsx(user, log, o) {

@@ -45,7 +45,7 @@ export async function waitPngs(timeoutSec: number, paths: string[]): Promise<num
       for (const p of missing) err("  " + p);
       return 3;
     }
-    await sleep(300);
+    await sleep(50); // cheap: a stat and an 8-byte read per missing file; AE writes a snap in tens of ms
   }
 }
 
