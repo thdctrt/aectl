@@ -335,13 +335,19 @@ function num(v, dflt) {
   return v && isFinite(n) && n > 0 ? n : dflt;
 }
 var app;
+var seenRunning;
 function aeApp() {
   if (app === void 0) app = process.env.AE_APP || detectApp() || "Adobe After Effects 2026";
   return app;
 }
+function aeRunningHint() {
+  aeApp();
+  return seenRunning;
+}
 function detectApp() {
   const ps = run("ps", ["-axo", "comm="]);
   const line = ps.stdout.split("\n").find((l) => l.endsWith("/Contents/MacOS/After Effects"));
+  seenRunning = !!line;
   if (line) return path2.basename(line.slice(0, line.indexOf(".app/Contents/MacOS/")));
   const found = [];
   let dirs = [];
@@ -6759,7 +6765,22 @@ function evalScript(code) {
 
 // src/runner.ts
 var EVENT_TIMEOUT = 10;
+function doScript(file) {
+  const lines = [
+    "on run argv",
+    `if application "${aeApp().replace(/["\\]/g, "\\$&")}" is running then`,
+    `with timeout of ${EVENT_TIMEOUT} seconds`,
+    "tell application (item 2 of argv) to \xABevent miscfile\xBB (item 1 of argv)",
+    "end timeout",
+    'return "true"',
+    "end if",
+    'return "false"',
+    "end run"
+  ];
+  return [...lines.flatMap((l) => ["-e", l]), file, aeApp()];
+}
 function aeRunning() {
+  if (aeRunningHint() === false) return false;
   const r = run("osascript", ["-e", `application "${aeApp()}" is running`]);
   return r.stdout.trim() === "true";
 }
@@ -6811,7 +6832,7 @@ async function runJsx(user, log, o) {
     err(`ae: ${user} failed the syntax/lint check; not run`);
     return 2;
   }
-  if (!aeRunning()) {
+  if (aeRunningHint() === false) {
     err(`ae: '${aeApp()}' is not running`);
     return 3;
   }
@@ -6834,7 +6855,11 @@ ${after}AE._end();
   rmSync(log + ".part", { force: true });
   const timeout = o.timeout ?? RUN_TIMEOUT;
   const start = Date.now();
-  const r = run("osascript", ["-e", "on run argv", "-e", `with timeout of ${EVENT_TIMEOUT} seconds`, "-e", `tell application "${aeApp()}" to DoScriptFile (item 1 of argv)`, "-e", "end timeout", "-e", "end run", combined]);
+  const r = run("osascript", doScript(combined));
+  if (r.status === 0 && r.stdout.trim() === "false") {
+    err(`ae: '${aeApp()}' is not running`);
+    return 3;
+  }
   if (r.status !== 0 && !/\(-1712\)/.test(r.stderr)) {
     err(`ae: osascript failed: ${(r.stdout + r.stderr).trim()}`);
     return 3;
