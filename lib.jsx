@@ -1702,7 +1702,7 @@ var AE = (function () {
         o = o || {};
         var fd = comp.frameDuration, n = Math.round(comp.duration / fd), a, b;
         var num = function (v, name) {
-            var x = Number(v);
+            var x = typeof v === "number" || (typeof v === "string" && /^\s*-?\d+\s*$/.test(v)) ? Number(v) : NaN;
             if (isNaN(x) || Math.round(x) !== x) { throw new Error("frameRange: " + name + " must be a whole frame number, got '" + v + "'"); }
             return x;
         };

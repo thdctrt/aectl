@@ -139,9 +139,8 @@ async function snapMaster(comp: string, file: string, span: { full: boolean; fro
   const rangeOpts = [span.full ? "full: true" : "", span.from !== undefined ? `from: ${span.from}` : "", span.to !== undefined ? `to: ${span.to}` : ""].filter(Boolean).join(", ");
   const head = `var c = AE.comp(${jsstr(comp)}), r = AE.frameRange(c, {${rangeOpts}});\nlog("RANGE " + r[0] + " " + r[1] + " " + c.frameRate);\n`;
   // --timeout bounds the whole export (the log waits and the PNG waits); without it, each step gets the usual timeouts
-  const deadline = timeout === undefined ? Infinity : Date.now() + timeout * 1000;
-  const left = () => Math.max(1, (deadline - Date.now()) / 1000);
-  const r0 = await runSnippet("export", "quick", head, { undo: false, label: "ae export", quiet: true, timeout: timeout === undefined ? undefined : left() });
+  const deadline = timeout === undefined ? undefined : Date.now() + timeout * 1000;
+  const r0 = await runSnippet("export", "quick", head, { undo: false, label: "ae export", quiet: true, deadline });
   if (r0.code) return r0.code;
   const [a, b, fps] = (readLog(r0.log).split("\n").find((l) => l.startsWith("RANGE ")) ?? "").slice(6).split(" ").map(Number);
   if (!(fps > 0) || !(b >= a)) {
@@ -175,13 +174,13 @@ async function snapMaster(comp: string, file: string, span: { full: boolean; fro
     for (let from = a; from <= b; from += QUICK_CHUNK) {
       const to = Math.min(b, from + QUICK_CHUNK - 1);
       if (exited) break; // ffmpeg gave up (bad output path, full disk): reported below, without snapping the rest
-      if (Date.now() >= deadline) {
+      if (deadline !== undefined && Date.now() >= deadline) {
         err(`ae: timeout: ${n} of ${b - a + 1} frames after ${timeout}s`);
         await stop();
         return 3;
       }
       const code = `var fr = [];\nfor (var f = ${from}; f <= ${to}; f++) { fr.push(f); }\nAE.snap(${jsstr(comp)}, fr, ${jsstr(dir)}, "q", ${jsstr(res)});\n`;
-      const r = await runSnippet("export", "quick", code, { undo: false, label: "ae export", quiet: true, ...(timeout === undefined ? { snapTimeout: Math.max(SNAP_TIMEOUT, 600) } : { timeout: left(), snapTimeout: left() }) });
+      const r = await runSnippet("export", "quick", code, { undo: false, label: "ae export", quiet: true, ...(timeout === undefined ? { snapTimeout: Math.max(SNAP_TIMEOUT, 600) } : { deadline, snapTimeout: Infinity }) });
       if (r.code) {
         await stop();
         return r.code;

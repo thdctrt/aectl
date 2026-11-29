@@ -9,7 +9,7 @@ import { makeSheet } from "../media.ts";
 import { runJsx } from "../runner.ts";
 import { type Cell, parseFrames, RES, snapFrames } from "./inspect.ts";
 import { parseBox } from "./media.ts";
-import { abspath, die, isFile, out } from "../util.ts";
+import { abspath, die, seconds, isFile, out } from "../util.ts";
 
 export async function cmdRun(argv: string[]): Promise<number> {
   const usage = "usage: ae run script.jsx [--log file] [--ro|--undo] [--no-rollback] [--timeout s] [--diff] [--ab Comp --frames 0,30,60 [--res r] [--crop x,y,w,h] [--cols N] [--width px]]";
@@ -35,7 +35,7 @@ export async function cmdRun(argv: string[]): Promise<number> {
   else if (p.opts["--undo"]) undo = true;
   // scripts that call AE.run/AE.peek/app.beginUndoGroup manage their own undo groups; plain scripts get one named after the file
   else undo = !/AE\.(run|peek)\s*\(|app\.beginUndoGroup\s*\(/.test(readFileSync(script, "utf8"));
-  const timeout = p.opts["--timeout"] ? Number(p.opts["--timeout"]) : undefined;
+  const timeout = p.opts["--timeout"] !== undefined ? seconds(p.opts["--timeout"]) : undefined;
 
   const abDir = path.join(WORK, "ab", ab.replace(/[^A-Za-z0-9_-]/g, "_"));
   let beforeCells: Cell[] = [];
@@ -69,15 +69,27 @@ export async function cmdRun(argv: string[]): Promise<number> {
 }
 
 export async function cmdEval(argv: string[]): Promise<number> {
-  const undo = !argv.includes("--ro");
-  const rollback = !argv.includes("--no-rollback");
-  const code = argv.filter((a) => a !== "--ro" && a !== "--no-rollback").join("\n");
-  if (!code) die("usage: ae eval 'js code' [--ro] [--no-rollback]   (the value of the last expression is logged)");
+  const usage = "usage: ae eval 'js code' [--ro] [--no-rollback] [--timeout s]   (the value of the last expression is logged)";
+  let undo = true;
+  let rollback = true;
+  let timeout: number | undefined;
+  const lines: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--ro") undo = false;
+    else if (a === "--no-rollback") rollback = false;
+    else if (a === "--timeout") timeout = seconds(argv[++i] ?? true);
+    // anything else that looks like a flag would become a line of code (and `--flag` alone is a syntax error in AE)
+    else if (/^--[a-z][a-z-]*$/.test(a)) die(`unknown option ${a}: ${usage}`);
+    else lines.push(a);
+  }
+  const code = lines.join("\n");
+  if (!code) die(usage);
   const dir = path.join(WORK, "eval");
   mkdirSync(dir, { recursive: true });
   const f = path.join(dir, "eval.jsx");
   writeFileSync(f, evalScript(code));
-  return runJsx(f, path.join(dir, "eval.log"), { undo, label: "ae eval", rollback, exprCheck: undo });
+  return runJsx(f, path.join(dir, "eval.log"), { undo, label: "ae eval", rollback, exprCheck: undo, timeout });
 }
 
 export async function cmdCheck(argv: string[]): Promise<number> {

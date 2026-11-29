@@ -110,6 +110,13 @@ describe("cli", () => {
     expect(r.err).toContain("failed the syntax/lint check; not run");
   });
 
+  it("eval refuses an unknown option instead of running it as code", () => {
+    const r = ae(["eval", "1", "--timout", "5"]);
+    expect(r.code).toBe(2);
+    expect(r.err).toContain("unknown option --timout");
+    expect(ae(["eval", "1", "--timeout", "x"]).err).toContain("--timeout must be a number of seconds");
+  });
+
   it("run reports a missing AE with exit 3 after the lint passes", () => {
     const d = tmp();
     writeFileSync(path.join(d, "s.jsx"), "log(1);\n");

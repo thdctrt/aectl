@@ -1,7 +1,8 @@
 // Running ExtendScript in AE: build <WORK>/run/<name>.combined.jsx (lib + wrapper + user code), hand it to AE through
 // osascript, wait for the log the script writes, print it, and wait for any PNGs it queued (saveFrameToPng is async).
 import { spawn } from "node:child_process";
-import { closeSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { closeSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { aeApp, DEBUG, LIB, RUN_TIMEOUT, SNAP_TIMEOUT, WORK } from "./env.ts";
 import { prep } from "./lint.ts";
@@ -80,6 +81,48 @@ export async function waitPngs(timeoutSec: number, paths: string[]): Promise<num
   }
 }
 
+/**
+ * A script this process stopped waiting for while AE was still running it. AE refuses a second script while one runs
+ * (with a modal "Attempt was made to run a second script" warning), so the next run waits for this one first.
+ */
+const PENDING = path.join(WORK, "run", "pending.json");
+interface Pending {
+  log: string; // the run log it will write when it ends
+  pid: string; // AE's process id then: another one means AE was restarted and the script is gone
+  script: string;
+  since: number;
+}
+
+function aePid(): string {
+  return run("pgrep", ["-x", "After Effects"]).stdout.trim().split("\n")[0] ?? "";
+}
+
+/** Wait (until `deadline`) for a script left running by an earlier run. Returns 0, or 3 when it is still running. */
+async function waitPending(deadline: number): Promise<number> {
+  let p: Pending;
+  try {
+    p = JSON.parse(readFileSync(PENDING, "utf8"));
+  } catch {
+    return 0;
+  }
+  let warned = false;
+  for (;;) {
+    if (exists(p.log) || aePid() !== p.pid) {
+      rmSync(PENDING, { force: true });
+      return 0;
+    }
+    if (Date.now() >= deadline) {
+      err(`ae: AE is still running an earlier script (${p.script}, started ${Math.round((Date.now() - p.since) / 1000)}s ago); AE runs one script at a time. Try again when it is done.`);
+      return 3;
+    }
+    if (!warned) {
+      err(`ae: waiting for an earlier script to finish in AE (${p.script})...`);
+      warned = true;
+    }
+    await sleep(200);
+  }
+}
+
 export interface RunOptions {
   undo: boolean;
   label: string;
@@ -90,6 +133,7 @@ export interface RunOptions {
   rollback?: boolean; // undo the step right away when the script fails
   exprCheck?: boolean; // afterwards, WARN about expression errors in the comps the script looked up (mutating runs)
   diff?: { before: string; after: string }; // write project snapshots before and after the script (ae run --diff)
+  deadline?: number; // Date.now() value both waits must end by (a multi-step command with one --timeout)
 }
 
 /**
@@ -110,6 +154,13 @@ export async function runJsx(user: string, log: string, o: RunOptions): Promise<
     err(`ae: ${user} failed the syntax/lint check; not run`);
     return 2;
   }
+  // AE writes this run's log under a name of its own: a script that timed out earlier may still write its log late,
+  // and must not be taken for this one's. It becomes `log` once it is complete.
+  const runLog = `${log}.${randomBytes(4).toString("hex")}`;
+  const timeout = Math.min(o.timeout ?? RUN_TIMEOUT, o.deadline === undefined ? Infinity : Math.max(0.1, (o.deadline - Date.now()) / 1000));
+  const start = Date.now(); // the timeout counts from here, whatever osascript or an earlier script is doing
+  const pending = await waitPending(start + timeout * 1000);
+  if (pending) return pending;
   const lib = readFileSync(LIB, "utf8");
   const offset = (lib.match(/\n/g)?.length ?? 0) + 1; // combined-file line where the user's line 1 lands
   if (o.diff) for (const f of [o.diff.before, o.diff.after]) rmSync(f, { force: true });
@@ -120,19 +171,16 @@ export async function runJsx(user: string, log: string, o: RunOptions): Promise<
     combined,
     "try{" +
       lib +
-      `AE._begin(${jsstr(log)}, ${jsstr(user)}, ${offset}, ${jsstr(WORK)}, ${o.rollback === true});${before}AE.run(${jsstr(o.label)}, function (log) {\n` +
+      `AE._begin(${jsstr(runLog)}, ${jsstr(user)}, ${offset}, ${jsstr(WORK)}, ${o.rollback === true});${before}AE.run(${jsstr(o.label)}, function (log) {\n` +
       readFileSync(prepped, "utf8") +
       `\n}, {undo: ${o.undo}, silent: true});\n${after}AE._end();\n` +
-      `}catch(__e){var __f=new File(${jsstr(log)});__f.encoding="UTF-8";__f.lineFeed="Unix";__f.open("w");__f.write("ERR fatal (lib/wrapper): "+__e.message+" line "+__e.line+"\\n");__f.close();}\n`,
+      `}catch(__e){var __f=new File(${jsstr(runLog)});__f.encoding="UTF-8";__f.lineFeed="Unix";__f.open("w");__f.write("ERR fatal (lib/wrapper): "+__e.message+" line "+__e.line+"\\n");__f.close();}\n`,
   );
   mkdirSync(path.dirname(log), { recursive: true });
   rmSync(log, { force: true });
-  rmSync(log + ".part", { force: true });
-  const timeout = o.timeout ?? RUN_TIMEOUT;
   // osascript returns when the script ends, when AE is not running ("false"), or when its event times out (-1712)
   // while AE carries on. It runs in the background: the log says when the script is done, and the timeout counts
-  // from here whatever osascript is doing.
-  const start = Date.now();
+  // from `start` whatever osascript is doing.
   const osa = spawn("osascript", doScript(combined), { stdio: ["ignore", "pipe", "pipe"] });
   let osaOut = "";
   let osaErr = "";
@@ -143,10 +191,14 @@ export async function runJsx(user: string, log: string, o: RunOptions): Promise<
     osaErr += e.message;
     osaStatus = -1;
   });
-  osa.on("close", (code) => (osaStatus = code ?? -1));
+  let osaDone = 0;
+  osa.on("close", (code) => {
+    osaStatus = code ?? -1;
+    osaDone = Date.now();
+  });
   let warned = false;
   try {
-    while (!exists(log)) {
+    while (!exists(runLog)) {
       if (osaStatus !== null) {
         if (osaStatus === 0 && osaOut.trim() === "false") {
           err(`ae: '${aeApp()}' is not running`);
@@ -156,10 +208,17 @@ export async function runJsx(user: string, log: string, o: RunOptions): Promise<
           err(`ae: osascript failed: ${(osaOut + osaErr).trim()}`);
           return 3;
         }
+        // a normal return means the script has ended, log written; none soon after means AE did not run it
+        if (osaStatus === 0 && osaDone && Date.now() - osaDone > 2000) {
+          err(`ae: AE did not run the script: another script was still running in AE (click OK in its warning dialog). Not run: ${user}`);
+          return 3;
+        }
       }
       const waited = (Date.now() - start) / 1000;
       if (waited >= timeout) {
-        err(`ae: no log after ${+timeout.toFixed(1)}s (${log}). AE busy, a modal dialog open in AE, or a macOS prompt to let this terminal control AE? combined script: ${combined}`);
+        // AE may still be running it: the next run waits for it instead of having AE refuse a second script
+        writeFileSync(PENDING, JSON.stringify({ log: runLog, pid: aePid(), script: user, since: start } satisfies Pending));
+        err(`ae: no log after ${+timeout.toFixed(1)}s (${runLog}). AE busy, a modal dialog open in AE, or a macOS prompt to let this terminal control AE? combined script: ${combined}`);
         return 3;
       }
       if (!warned && waited >= 10) {
@@ -170,13 +229,14 @@ export async function runJsx(user: string, log: string, o: RunOptions): Promise<
     }
   } finally {
     if (osaStatus === null) {
-      // the script is done or given up on; AE does not need osascript for either, and its pipes must not keep us alive
-      osa.kill();
+      // let it go, but do not kill it: on a timeout it may not have handed AE the script yet, and killing it would
+      // make whether the script still runs a matter of luck. Its pipes must not keep this process alive.
       osa.stdout.destroy();
       osa.stderr.destroy();
       osa.unref();
     }
   }
+  renameSync(runLog, log);
   const text = readFileSync(log, "utf8");
   const lines = text.split("\n");
   const failed = lines.some((l) => l.startsWith("ERR"));
@@ -187,7 +247,8 @@ export async function runJsx(user: string, log: string, o: RunOptions): Promise<
   }
   const pngs = lines.filter((l) => l.startsWith("PNG ")).map((l) => l.slice(4));
   if (pngs.length) {
-    const code = await waitPngs(o.snapTimeout ?? SNAP_TIMEOUT, pngs);
+    const left = o.deadline === undefined ? Infinity : Math.max(0.1, (o.deadline - Date.now()) / 1000);
+    const code = await waitPngs(Math.min(o.snapTimeout ?? SNAP_TIMEOUT, left), pngs);
     if (code) return code;
     if (!o.quiet) err(`ae: ${pngs.length} PNG(s) ready`);
   }

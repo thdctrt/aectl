@@ -55,7 +55,7 @@ export async function cmdDoctor(): Promise<number> {
     warn(`'${app}' is not running: start it and run ae doctor again to test the connection`);
   } else {
     // the first run makes macOS ask whether this terminal may control AE
-    const captured = await captureStderr(() => runSnippet("doctor", "doctor", 'log("AE " + app.version);\n', { undo: false, label: "ae doctor", quiet: true, timeout: 60 })); // a first run waits for the macOS Automation prompt
+    const captured = await captureStderr(() => runSnippet("doctor", "doctor", 'log("AE " + app.version);\n', { undo: false, label: "ae doctor", quiet: true, timeout: 120 })); // a first run waits for the macOS Automation prompt (the event allows 100 s)
     const { code, log } = captured.value;
     if (code === 0) {
       ok("round trip: " + (readLog(log).split("\n").find((l) => l.startsWith("AE ")) ?? ""));

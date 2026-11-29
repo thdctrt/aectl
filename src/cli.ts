@@ -15,7 +15,7 @@ export const USAGE = `ae - drive Adobe After Effects from the shell (macOS). See
   ae run script.jsx [--log file] [--ro|--undo] [--no-rollback] [--timeout s]   (a failed run is undone unless --no-rollback)
   ae run script.jsx --diff        also print what the script changed in the project
   ae run script.jsx --ab "Comp" --frames 0,60,120 [--res r] [--crop x,y,w,h]   before/after contact sheet
-  ae eval 'js' [--ro] [--no-rollback]    ae check script.jsx [more.jsx ...]
+  ae eval 'js' [--ro] [--no-rollback] [--timeout s]    ae check script.jsx [more.jsx ...]
   ae sel                          the active comp, its playhead, the selected layers/properties/keys
   ae dump "Comp" [--depth N] [--layer name] [--at F] [--props] [--no-keys] [--max-keys N] [--raw-text]
   ae tree [--main "Comp"]         (default: the active comp)

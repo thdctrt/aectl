@@ -18,6 +18,13 @@ export function die(msg: string): never {
   throw new Exit(2, "ae: " + msg);
 }
 
+/** A --timeout value: seconds > 0, or a usage error (a NaN would never time out). */
+export function seconds(v: string | true): number {
+  const n = Number(v);
+  if (typeof v !== "string" || !(n > 0)) die(`--timeout must be a number of seconds, got '${v === true ? "" : v}'`);
+  return n;
+}
+
 export function err(msg: string): void {
   process.stderr.write(msg.endsWith("\n") ? msg : msg + "\n");
 }

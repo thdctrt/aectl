@@ -236,5 +236,21 @@ describe("long scripts", () => {
     expect(r.stderr).toContain("no log after 1s");
     expect(Date.now() - t).toBeLessThan(10000);
   }, 20000);
+
+  it("does not take a late log of an earlier run for this run's", () => {
+    // the fake writes the plain log path (what a timed-out earlier run of the same script would do), never this run's
+    const { env } = fakeOsa(['for a; do file="$prev"; prev="$a"; done', `log=$(sed -n 's/.*AE\\._begin("\\([^"]*\\.log\\)[^"]*".*/\\1/p' "$file" | head -n 1)`, 'printf "stale\\n" > "$log"', "echo true"].join("\n"));
+    const r = spawnSync(path.join(ROOT, "ae"), ["eval", "1", "--ro"], { encoding: "utf8", env: { ...env, AE_TIMEOUT: "1" } });
+    expect(r.stdout).not.toContain("stale");
+    expect(r.status).toBe(3);
+  }, 20000);
+
+  it("refuses a --timeout that is not a number (it would never time out)", () => {
+    const f = path.join(tmp(), "x.jsx");
+    writeFileSync(f, "log(1);\n");
+    const r = spawnSync(path.join(ROOT, "ae"), ["run", f, "--timeout", "5s"], { encoding: "utf8", env: fakeOsa("echo true").env });
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain("--timeout must be a number of seconds");
+  });
 });
 

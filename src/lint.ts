@@ -169,6 +169,22 @@ export function lint(src: string, libPath?: string): Finding[] {
   });
   const members = libPath && !declared.has("AE") ? aeMembers(libPath) : new Set<string>();
 
+  // A statement that starts with ++/-- right after one that ended without a semicolon: JavaScript inserts the
+  // semicolon, ExtendScript reads the ++/-- as a postfix on the line before ("Expected: ;" dialog). Not after a
+  // statement that ends with } or ;, nor after return/break/continue (checked in AE 2027).
+  walk.full(ast, (n: Node) => {
+    const list: Node[] | undefined = n.type === "Program" || n.type === "BlockStatement" ? n.body : n.type === "SwitchCase" ? n.consequent : undefined;
+    if (!list) return;
+    for (let i = 1; i < list.length; i++) {
+      const prev = list[i - 1];
+      const cur = list[i];
+      const op = code.slice(cur.start, cur.start + 2);
+      if (cur.type !== "ExpressionStatement" || (op !== "++" && op !== "--")) continue;
+      if (/[;}]/.test(code[prev.end - 1]) || ["ReturnStatement", "BreakStatement", "ContinueStatement", "EmptyStatement"].includes(prev.type)) continue;
+      at(cur, "error", `line starts with ${op} after a statement without a semicolon: ExtendScript reads it as a postfix ${op} on the line before ("Expected: ;"): end that line with ;`);
+    }
+  });
+
   walk.full(ast, (n: Node) => {
     switch (n.type) {
       case "ArrowFunctionExpression":

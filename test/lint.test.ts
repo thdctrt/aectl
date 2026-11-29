@@ -11,7 +11,7 @@ const errorsOf = (src: string) => lint(src, LIB).filter((f) => f.level === "erro
 const warningsOf = (src: string) => lint(src, LIB).filter((f) => f.level === "warning");
 
 // Every row was checked against the ExtendScript engine of AE 2026 (26.5) with eval() inside try/catch.
-describe("matches what AE 2026 ExtendScript accepts", () => {
+describe("matches what AE 2026/2027 ExtendScript accepts", () => {
   const rejected: [string, string][] = [
     ["future reserved word as a name", "var short = 1;"],
     ["int as a name", "var int = 1;"],
@@ -43,6 +43,14 @@ describe("matches what AE 2026 ExtendScript accepts", () => {
     ["generator", "function* g() {}"],
     ["catch without binding", "try {} catch {}"],
     ["executeCommand", "app.executeCommand(2004);"],
+    ["-- after a line without ;", "var t = 5\n--t;"],
+    ["++ after a line without ;", "var t = 5\n++t;"],
+    ["++ after a call without ;", "f()\n++t;"],
+    ["-- after an array without ;", "var a = [1]\n--t;"],
+    ["-- after a string without ;", "var s = 'x'\n--t;"],
+    ["++ after a line ending in a comment", "var t = 5 // c\n++t;"],
+    ["-- indented, in a block", "if (x) { var t = 5\n   --t; }"],
+    ["a flag passed to ae eval as code", '"alive " + app.project.numItems\n--timeout\nvar r = (5);'],
   ];
   it.each(rejected)("rejects %s", (_name, src) => {
     expect(errorsOf(src).length).toBeGreaterThan(0);
@@ -59,6 +67,14 @@ describe("matches what AE 2026 ExtendScript accepts", () => {
     ["Date.now", "var t = Date.now();"],
     ["top-level return (the runner wraps scripts in a function)", "if (true) { return; }"],
     ["regex flags g, i, m", "var r = /a/gim;"],
+    ["-- after ;", "var t = 5;\n--t;"],
+    ["-- after }", "if (true) { var t = 5 }\n--t;"],
+    ["postfix -- then a new line", "var t = 5;\nt--\nt;"],
+    ["-- as the body of if ()", "var t = 5; if (true)\n--t;"],
+    ["-- as the body of while ()", "var t = 5, k = 0; while (k++ < 1)\n--t;"],
+    ["-- after else", "var t = 5; if (false) {} else\n--t;"],
+    ["-- after return", "function g() { var t = 5; return\n--t; }"],
+    ["a line without ; then a plain assignment", "var t = 5\nt = 6;"],
   ];
   it.each(accepted)("accepts %s", (_name, src) => {
     expect(errorsOf(src)).toEqual([]);

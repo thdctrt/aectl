@@ -122,6 +122,7 @@ AE.run("aetools test", function (log) {
     try { AE.frameRange(c, { from: 240, to: 250 }); } catch (e) { frErr = e.message; }
     var fr5 = AE.frameRange(c, { from: "5", to: "40" }), frBad = "";
     try { AE.frameRange(c, { from: "x" }); } catch (e2) { frBad = e2.message; }
+    try { AE.frameRange(c, { from: "" }); frBad = "empty accepted"; } catch (e3) { }
     check("frameRange: work area, full, open ends, outside the comp",
         fr1.join() === "25,74" && fr2.join() === "0,249" && fr3.join() === "5,249" && fr4.join() === "0,9" && frErr.indexOf("outside") >= 0 &&
         fr5.join() === "5,40" && frBad.indexOf("whole") >= 0,

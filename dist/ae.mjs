@@ -15,6 +15,11 @@ var Exit = class extends Error {
 function die(msg) {
   throw new Exit(2, "ae: " + msg);
 }
+function seconds(v) {
+  const n = Number(v);
+  if (typeof v !== "string" || !(n > 0)) die(`--timeout must be a number of seconds, got '${v === true ? "" : v}'`);
+  return n;
+}
 function err(msg) {
   process.stderr.write(msg.endsWith("\n") ? msg : msg + "\n");
 }
@@ -318,7 +323,8 @@ function tempo(input, raw = noveltyOf(input)) {
 
 // src/runner.ts
 import { spawn as spawn2 } from "node:child_process";
-import { closeSync, mkdirSync, openSync, readFileSync as readFileSync2, readSync, rmSync, statSync as statSync2, writeFileSync as writeFileSync2 } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { closeSync, mkdirSync, openSync, readFileSync as readFileSync2, readSync, renameSync, rmSync, statSync as statSync2, writeFileSync as writeFileSync2 } from "node:fs";
 import path4 from "node:path";
 
 // src/env.ts
@@ -6565,6 +6571,18 @@ function lint(src, libPath) {
   });
   const members = libPath && !declared.has("AE") ? aeMembers(libPath) : /* @__PURE__ */ new Set();
   full(ast, (n) => {
+    const list2 = n.type === "Program" || n.type === "BlockStatement" ? n.body : n.type === "SwitchCase" ? n.consequent : void 0;
+    if (!list2) return;
+    for (let i2 = 1; i2 < list2.length; i2++) {
+      const prev = list2[i2 - 1];
+      const cur = list2[i2];
+      const op = code.slice(cur.start, cur.start + 2);
+      if (cur.type !== "ExpressionStatement" || op !== "++" && op !== "--") continue;
+      if (/[;}]/.test(code[prev.end - 1]) || ["ReturnStatement", "BreakStatement", "ContinueStatement", "EmptyStatement"].includes(prev.type)) continue;
+      at2(cur, "error", `line starts with ${op} after a statement without a semicolon: ExtendScript reads it as a postfix ${op} on the line before ("Expected: ;"): end that line with ;`);
+    }
+  });
+  full(ast, (n) => {
     switch (n.type) {
       case "ArrowFunctionExpression":
         return at2(n, "error", "arrow function (ES6): use function (x) { return ...; }");
@@ -6842,6 +6860,34 @@ async function waitPngs(timeoutSec, paths) {
     await sleep(50);
   }
 }
+var PENDING = path4.join(WORK, "run", "pending.json");
+function aePid() {
+  return run("pgrep", ["-x", "After Effects"]).stdout.trim().split("\n")[0] ?? "";
+}
+async function waitPending(deadline) {
+  let p;
+  try {
+    p = JSON.parse(readFileSync2(PENDING, "utf8"));
+  } catch {
+    return 0;
+  }
+  let warned = false;
+  for (; ; ) {
+    if (exists(p.log) || aePid() !== p.pid) {
+      rmSync(PENDING, { force: true });
+      return 0;
+    }
+    if (Date.now() >= deadline) {
+      err(`ae: AE is still running an earlier script (${p.script}, started ${Math.round((Date.now() - p.since) / 1e3)}s ago); AE runs one script at a time. Try again when it is done.`);
+      return 3;
+    }
+    if (!warned) {
+      err(`ae: waiting for an earlier script to finish in AE (${p.script})...`);
+      warned = true;
+    }
+    await sleep(200);
+  }
+}
 async function runJsx(user, log, o) {
   need("osascript");
   if (!exists(LIB)) {
@@ -6856,6 +6902,11 @@ async function runJsx(user, log, o) {
     err(`ae: ${user} failed the syntax/lint check; not run`);
     return 2;
   }
+  const runLog = `${log}.${randomBytes(4).toString("hex")}`;
+  const timeout = Math.min(o.timeout ?? RUN_TIMEOUT, o.deadline === void 0 ? Infinity : Math.max(0.1, (o.deadline - Date.now()) / 1e3));
+  const start = Date.now();
+  const pending = await waitPending(start + timeout * 1e3);
+  if (pending) return pending;
   const lib = readFileSync2(LIB, "utf8");
   const offset2 = (lib.match(/\n/g)?.length ?? 0) + 1;
   if (o.diff) for (const f of [o.diff.before, o.diff.after]) rmSync(f, { force: true });
@@ -6863,18 +6914,15 @@ async function runJsx(user, log, o) {
   const after = (o.exprCheck ? "AE._checkExprs();" : "") + (o.diff ? `AE._snapshotTo(${jsstr(o.diff.after)});` : "");
   writeFileSync2(
     combined,
-    "try{" + lib + `AE._begin(${jsstr(log)}, ${jsstr(user)}, ${offset2}, ${jsstr(WORK)}, ${o.rollback === true});${before}AE.run(${jsstr(o.label)}, function (log) {
+    "try{" + lib + `AE._begin(${jsstr(runLog)}, ${jsstr(user)}, ${offset2}, ${jsstr(WORK)}, ${o.rollback === true});${before}AE.run(${jsstr(o.label)}, function (log) {
 ` + readFileSync2(prepped, "utf8") + `
 }, {undo: ${o.undo}, silent: true});
 ${after}AE._end();
-}catch(__e){var __f=new File(${jsstr(log)});__f.encoding="UTF-8";__f.lineFeed="Unix";__f.open("w");__f.write("ERR fatal (lib/wrapper): "+__e.message+" line "+__e.line+"\\n");__f.close();}
+}catch(__e){var __f=new File(${jsstr(runLog)});__f.encoding="UTF-8";__f.lineFeed="Unix";__f.open("w");__f.write("ERR fatal (lib/wrapper): "+__e.message+" line "+__e.line+"\\n");__f.close();}
 `
   );
   mkdirSync(path4.dirname(log), { recursive: true });
   rmSync(log, { force: true });
-  rmSync(log + ".part", { force: true });
-  const timeout = o.timeout ?? RUN_TIMEOUT;
-  const start = Date.now();
   const osa = spawn2("osascript", doScript(combined), { stdio: ["ignore", "pipe", "pipe"] });
   let osaOut = "";
   let osaErr = "";
@@ -6885,10 +6933,14 @@ ${after}AE._end();
     osaErr += e.message;
     osaStatus = -1;
   });
-  osa.on("close", (code) => osaStatus = code ?? -1);
+  let osaDone = 0;
+  osa.on("close", (code) => {
+    osaStatus = code ?? -1;
+    osaDone = Date.now();
+  });
   let warned = false;
   try {
-    while (!exists(log)) {
+    while (!exists(runLog)) {
       if (osaStatus !== null) {
         if (osaStatus === 0 && osaOut.trim() === "false") {
           err(`ae: '${aeApp()}' is not running`);
@@ -6898,10 +6950,15 @@ ${after}AE._end();
           err(`ae: osascript failed: ${(osaOut + osaErr).trim()}`);
           return 3;
         }
+        if (osaStatus === 0 && osaDone && Date.now() - osaDone > 2e3) {
+          err(`ae: AE did not run the script: another script was still running in AE (click OK in its warning dialog). Not run: ${user}`);
+          return 3;
+        }
       }
       const waited = (Date.now() - start) / 1e3;
       if (waited >= timeout) {
-        err(`ae: no log after ${+timeout.toFixed(1)}s (${log}). AE busy, a modal dialog open in AE, or a macOS prompt to let this terminal control AE? combined script: ${combined}`);
+        writeFileSync2(PENDING, JSON.stringify({ log: runLog, pid: aePid(), script: user, since: start }));
+        err(`ae: no log after ${+timeout.toFixed(1)}s (${runLog}). AE busy, a modal dialog open in AE, or a macOS prompt to let this terminal control AE? combined script: ${combined}`);
         return 3;
       }
       if (!warned && waited >= 10) {
@@ -6912,12 +6969,12 @@ ${after}AE._end();
     }
   } finally {
     if (osaStatus === null) {
-      osa.kill();
       osa.stdout.destroy();
       osa.stderr.destroy();
       osa.unref();
     }
   }
+  renameSync(runLog, log);
   const text = readFileSync2(log, "utf8");
   const lines = text.split("\n");
   const failed = lines.some((l) => l.startsWith("ERR"));
@@ -6928,7 +6985,8 @@ ${after}AE._end();
   }
   const pngs = lines.filter((l) => l.startsWith("PNG ")).map((l) => l.slice(4));
   if (pngs.length) {
-    const code = await waitPngs(o.snapTimeout ?? SNAP_TIMEOUT, pngs);
+    const left = o.deadline === void 0 ? Infinity : Math.max(0.1, (o.deadline - Date.now()) / 1e3);
+    const code = await waitPngs(Math.min(o.snapTimeout ?? SNAP_TIMEOUT, left), pngs);
     if (code) return code;
     if (!o.quiet) err(`ae: ${pngs.length} PNG(s) ready`);
   }
@@ -7374,9 +7432,8 @@ async function snapMaster(comp, file, span, res, timeout) {
   const head = `var c = AE.comp(${jsstr(comp)}), r = AE.frameRange(c, {${rangeOpts}});
 log("RANGE " + r[0] + " " + r[1] + " " + c.frameRate);
 `;
-  const deadline = timeout === void 0 ? Infinity : Date.now() + timeout * 1e3;
-  const left = () => Math.max(1, (deadline - Date.now()) / 1e3);
-  const r0 = await runSnippet("export", "quick", head, { undo: false, label: "ae export", quiet: true, timeout: timeout === void 0 ? void 0 : left() });
+  const deadline = timeout === void 0 ? void 0 : Date.now() + timeout * 1e3;
+  const r0 = await runSnippet("export", "quick", head, { undo: false, label: "ae export", quiet: true, deadline });
   if (r0.code) return r0.code;
   const [a, b, fps] = (readLog(r0.log).split("\n").find((l) => l.startsWith("RANGE ")) ?? "").slice(6).split(" ").map(Number);
   if (!(fps > 0) || !(b >= a)) {
@@ -7409,7 +7466,7 @@ log("RANGE " + r[0] + " " + r[1] + " " + c.frameRate);
     for (let from = a; from <= b; from += QUICK_CHUNK) {
       const to = Math.min(b, from + QUICK_CHUNK - 1);
       if (exited) break;
-      if (Date.now() >= deadline) {
+      if (deadline !== void 0 && Date.now() >= deadline) {
         err(`ae: timeout: ${n} of ${b - a + 1} frames after ${timeout}s`);
         await stop();
         return 3;
@@ -7418,7 +7475,7 @@ log("RANGE " + r[0] + " " + r[1] + " " + c.frameRate);
 for (var f = ${from}; f <= ${to}; f++) { fr.push(f); }
 AE.snap(${jsstr(comp)}, fr, ${jsstr(dir)}, "q", ${jsstr(res)});
 `;
-      const r = await runSnippet("export", "quick", code, { undo: false, label: "ae export", quiet: true, ...timeout === void 0 ? { snapTimeout: Math.max(SNAP_TIMEOUT, 600) } : { timeout: left(), snapTimeout: left() } });
+      const r = await runSnippet("export", "quick", code, { undo: false, label: "ae export", quiet: true, ...timeout === void 0 ? { snapTimeout: Math.max(SNAP_TIMEOUT, 600) } : { deadline, snapTimeout: Infinity } });
       if (r.code) {
         await stop();
         return r.code;
@@ -7527,7 +7584,7 @@ async function exportWithAme(comp, preset, target, span, timeout, wait) {
 }
 
 // src/commands/inspect.ts
-import { mkdirSync as mkdirSync5, readFileSync as readFileSync4, renameSync } from "node:fs";
+import { mkdirSync as mkdirSync5, readFileSync as readFileSync4, renameSync as renameSync2 } from "node:fs";
 import path8 from "node:path";
 
 // src/commands/media.ts
@@ -7694,7 +7751,7 @@ async function cmdSnap(argv) {
   const frames = parseFrames(spec);
   const prefix = str(p, "--prefix") || comp.replace(/[^A-Za-z0-9_-]/g, "_");
   const dir = abspath(str(p, "--out") || path8.join(WORK, "snap", comp.replace(/[^A-Za-z0-9_-]/g, "_")));
-  const r = await snapFrames(comp, frames, dir, prefix, res, crop, p.opts["--timeout"] ? Number(p.opts["--timeout"]) : void 0);
+  const r = await snapFrames(comp, frames, dir, prefix, res, crop, p.opts["--timeout"] !== void 0 ? seconds(p.opts["--timeout"]) : void 0);
   if (r.code) return r.code;
   for (const c of r.cells) out(c.file);
   if (p.opts["--sheet"] && r.cells.length) {
@@ -7710,7 +7767,7 @@ function cropPng(file, region, compW) {
   const tmp = file.replace(/\.png$/, ".crop.png");
   const r = run("ffmpeg", ["-v", "error", "-y", "-i", file, "-vf", cropFilter(region, compW > 0 ? w / compW : 1, w, h), "-frames:v", "1", "-update", "1", tmp], { stdio: ["ignore", "inherit", "inherit"] });
   if (r.status !== 0) die(`ffmpeg could not crop ${file}`);
-  renameSync(tmp, file);
+  renameSync2(tmp, file);
 }
 
 // src/commands/save.ts
@@ -7905,7 +7962,7 @@ async function cmdRun(argv) {
   if (p.opts["--ro"]) undo = false;
   else if (p.opts["--undo"]) undo = true;
   else undo = !/AE\.(run|peek)\s*\(|app\.beginUndoGroup\s*\(/.test(readFileSync5(script, "utf8"));
-  const timeout = p.opts["--timeout"] ? Number(p.opts["--timeout"]) : void 0;
+  const timeout = p.opts["--timeout"] !== void 0 ? seconds(p.opts["--timeout"]) : void 0;
   const abDir = path10.join(WORK, "ab", ab.replace(/[^A-Za-z0-9_-]/g, "_"));
   let beforeCells = [];
   if (ab) {
@@ -7936,15 +7993,26 @@ async function cmdRun(argv) {
   return code;
 }
 async function cmdEval(argv) {
-  const undo = !argv.includes("--ro");
-  const rollback = !argv.includes("--no-rollback");
-  const code = argv.filter((a) => a !== "--ro" && a !== "--no-rollback").join("\n");
-  if (!code) die("usage: ae eval 'js code' [--ro] [--no-rollback]   (the value of the last expression is logged)");
+  const usage = "usage: ae eval 'js code' [--ro] [--no-rollback] [--timeout s]   (the value of the last expression is logged)";
+  let undo = true;
+  let rollback = true;
+  let timeout;
+  const lines = [];
+  for (let i2 = 0; i2 < argv.length; i2++) {
+    const a = argv[i2];
+    if (a === "--ro") undo = false;
+    else if (a === "--no-rollback") rollback = false;
+    else if (a === "--timeout") timeout = seconds(argv[++i2] ?? true);
+    else if (/^--[a-z][a-z-]*$/.test(a)) die(`unknown option ${a}: ${usage}`);
+    else lines.push(a);
+  }
+  const code = lines.join("\n");
+  if (!code) die(usage);
   const dir = path10.join(WORK, "eval");
   mkdirSync7(dir, { recursive: true });
   const f = path10.join(dir, "eval.jsx");
   writeFileSync3(f, evalScript(code));
-  return runJsx(f, path10.join(dir, "eval.log"), { undo, label: "ae eval", rollback, exprCheck: undo });
+  return runJsx(f, path10.join(dir, "eval.log"), { undo, label: "ae eval", rollback, exprCheck: undo, timeout });
 }
 async function cmdCheck(argv) {
   if (!argv.length) die("usage: ae check script.jsx [more.jsx ...]");
@@ -8007,7 +8075,7 @@ async function cmdDoctor() {
   } else if (!aeRunning()) {
     warn(`'${app2}' is not running: start it and run ae doctor again to test the connection`);
   } else {
-    const captured = await captureStderr(() => runSnippet("doctor", "doctor", 'log("AE " + app.version);\n', { undo: false, label: "ae doctor", quiet: true, timeout: 60 }));
+    const captured = await captureStderr(() => runSnippet("doctor", "doctor", 'log("AE " + app.version);\n', { undo: false, label: "ae doctor", quiet: true, timeout: 120 }));
     const { code, log } = captured.value;
     if (code === 0) {
       ok("round trip: " + (readLog(log).split("\n").find((l) => l.startsWith("AE ")) ?? ""));
@@ -8155,7 +8223,7 @@ async function cmdHook() {
 import path13 from "node:path";
 
 // src/plot.ts
-import { mkdirSync as mkdirSync9, renameSync as renameSync2, rmSync as rmSync4, writeFileSync as writeFileSync4 } from "node:fs";
+import { mkdirSync as mkdirSync9, renameSync as renameSync3, rmSync as rmSync4, writeFileSync as writeFileSync4 } from "node:fs";
 import path12 from "node:path";
 import { deflateSync } from "node:zlib";
 var BG = [24, 24, 24];
@@ -8303,7 +8371,7 @@ function renderChart(file, ch) {
   const vf = labels.map((l) => `drawtext=fontfile='${font2}':text='${safe(l.text)}':x=${Math.round(l.x)}:y=${Math.round(l.y)}:fontsize=${l.size}:fontcolor=${l.color}`).join(",");
   const res = run("ffmpeg", ["-v", "error", "-y", "-i", plain, "-vf", vf, "-frames:v", "1", "-update", "1", file]);
   if (res.status !== 0) {
-    renameSync2(plain, file);
+    renameSync3(plain, file);
     return false;
   }
   rmSync4(plain, { force: true });
@@ -8936,7 +9004,7 @@ var USAGE3 = `ae - drive Adobe After Effects from the shell (macOS). See README.
   ae run script.jsx [--log file] [--ro|--undo] [--no-rollback] [--timeout s]   (a failed run is undone unless --no-rollback)
   ae run script.jsx --diff        also print what the script changed in the project
   ae run script.jsx --ab "Comp" --frames 0,60,120 [--res r] [--crop x,y,w,h]   before/after contact sheet
-  ae eval 'js' [--ro] [--no-rollback]    ae check script.jsx [more.jsx ...]
+  ae eval 'js' [--ro] [--no-rollback] [--timeout s]    ae check script.jsx [more.jsx ...]
   ae sel                          the active comp, its playhead, the selected layers/properties/keys
   ae dump "Comp" [--depth N] [--layer name] [--at F] [--props] [--no-keys] [--max-keys N] [--raw-text]
   ae tree [--main "Comp"]         (default: the active comp)

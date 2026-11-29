@@ -76,7 +76,7 @@ _ae() {
     check)
       _arguments '1:script:_files -g "*.jsx(-.)"' ;;
     eval)
-      _arguments '1:js code:' '--ro[no undo group]' '--no-rollback[keep what a failed run changed]' ;;
+      _arguments '1:js code:' '--ro[no undo group]' '--no-rollback[keep what a failed run changed]' '--timeout[seconds to wait for AE]:seconds:' ;;
     dump)
       _arguments \
         '1:comp:_ae_comps' \

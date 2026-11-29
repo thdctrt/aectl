@@ -103,6 +103,7 @@ ae mcp                                                       # the same tools as
 - Env: `AE_TIMEOUT` (log wait, default 300 s), `AE_SNAP_TIMEOUT` (PNG wait, default 60 s), `AE_TMP` (work dir,
   default `$TMPDIR`), `AE_DEBUG=1` (PNG wait timing), `AE_APP` (app name; default: the running AE, else the newest one in /Applications).
 - Exit codes: 0 ok, 1 ERR logged, 2 usage/syntax/lint, 3 AE not running / timeout (a modal dialog in AE is the usual cause).
+  After a timeout AE may still be running the script: the next command waits for it (AE runs one script at a time).
 - `ae <command> --help` prints that command's usage.
 - `save`: prints the project path and whether it has unsaved changes, then saves with AE's own Save (not undoable).
   Does nothing when there are no unsaved changes. `--status` only reports. `--backup` first copies the current .aep on

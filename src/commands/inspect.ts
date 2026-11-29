@@ -6,7 +6,7 @@ import { WORK } from "../env.ts";
 import { cropFilter, makeSheet } from "../media.ts";
 import { parseBox } from "./media.ts";
 import { readLog, runSnippet } from "../runner.ts";
-import { abspath, die, jsstr, out, run } from "../util.ts";
+import { abspath, die, seconds, jsstr, out, run } from "../util.ts";
 
 export async function cmdDump(argv: string[]): Promise<number> {
   const p = parseArgs(argv, "dump", ["--depth", "--layer", "--max-keys", "--at"], ["--no-keys", "--raw-text", "--props"]);
@@ -87,7 +87,7 @@ export async function cmdSnap(argv: string[]): Promise<number> {
   const prefix = str(p, "--prefix") || comp.replace(/[^A-Za-z0-9_-]/g, "_");
   // one folder per comp whatever the prefix, as documented: several prefixes of one comp land side by side
   const dir = abspath(str(p, "--out") || path.join(WORK, "snap", comp.replace(/[^A-Za-z0-9_-]/g, "_")));
-  const r = await snapFrames(comp, frames, dir, prefix, res, crop, p.opts["--timeout"] ? Number(p.opts["--timeout"]) : undefined);
+  const r = await snapFrames(comp, frames, dir, prefix, res, crop, p.opts["--timeout"] !== undefined ? seconds(p.opts["--timeout"]) : undefined);
   if (r.code) return r.code;
   for (const c of r.cells) out(c.file);
   if (p.opts["--sheet"] && r.cells.length) {
