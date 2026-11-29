@@ -6997,7 +6997,9 @@ log(__f.length + " beat marker(s) on '" + __L.name + "'");
 }
 
 // src/commands/export.ts
-import { mkdirSync as mkdirSync3, readdirSync as readdirSync2, rmSync as rmSync2, statSync as statSync3, writeFileSync as writeFileSync3 } from "node:fs";
+import { spawn as spawn2 } from "node:child_process";
+import { once } from "node:events";
+import { mkdirSync as mkdirSync3, readdirSync as readdirSync2, readFileSync as readFileSync3, rmSync as rmSync2, statSync as statSync3 } from "node:fs";
 import path6 from "node:path";
 
 // src/media.ts
@@ -7313,40 +7315,75 @@ async function renderInAe(comp, file, o, timeout) {
   }
   return written;
 }
+var QUICK_CHUNK = 250;
+function fpsArg(fps) {
+  const ntsc = Math.round(fps * 1.001);
+  if (Math.abs(fps - ntsc / 1.001) < 1e-4 && Math.abs(fps - ntsc) > 1e-3) return `${ntsc * 1e3}/1001`;
+  if (Math.abs(fps - Math.round(fps)) < 1e-6) return String(Math.round(fps));
+  return String(fps);
+}
 async function snapMaster(comp, file, span, res, timeout) {
   const dir = path6.join(WORK, "export", "quick");
   mkdirSync3(dir, { recursive: true });
   for (const f of readdirSync2(dir)) if (/^q_f\d+\.png$/.test(f)) rmSync2(path6.join(dir, f), { force: true });
   const range = span.from !== void 0 || span.to !== void 0 ? `a = ${span.from ?? 0}; b = ${span.to === void 0 ? "Math.round(c.duration / fd) - 1" : span.to};` : span.full ? "a = 0; b = Math.round(c.duration / fd) - 1;" : "a = Math.round(c.workAreaStart / fd); b = Math.round((c.workAreaStart + c.workAreaDuration) / fd) - 1;";
-  const code = `var c = AE.comp(${jsstr(comp)}), fd = c.frameDuration, a, b, fr = [];
+  const head = `var c = AE.comp(${jsstr(comp)}), fd = c.frameDuration, a, b;
 ${range}
 if (b < a) { throw new Error("export: empty frame range " + a + ".." + b); }
-if (b - a > 3000) { throw new Error("export --quick: " + (b - a + 1) + " frames is too many; use the render queue (no --quick)"); }
-for (var f = a; f <= b; f++) { fr.push(f); }
-log("FPS " + c.frameRate);
+var n = Math.round(c.duration / fd);
+if (a < 0 || b >= n) { throw new Error("export: frames " + a + ".." + b + " outside '" + c.name + "' (0.." + (n - 1) + ")"); }
+log("RANGE " + a + " " + b + " " + c.frameRate);
+`;
+  const r0 = await runSnippet("export", "quick", head, { undo: false, label: "ae export", quiet: true });
+  if (r0.code) return r0.code;
+  const [a, b, fps] = (readLog(r0.log).split("\n").find((l) => l.startsWith("RANGE ")) ?? "").slice(6).split(" ").map(Number);
+  if (!(fps > 0) || !(b >= a)) {
+    err(`ae: could not read the frame range (log: ${r0.log})`);
+    return 1;
+  }
+  const ff = spawn2("ffmpeg", ["-v", "error", "-y", "-f", "image2pipe", "-c:v", "png", "-framerate", fpsArg(fps), "-i", "-", "-c:v", "png", "-pix_fmt", "rgba", file], { stdio: ["pipe", "ignore", "inherit"] });
+  const finished = new Promise((resolve) => {
+    ff.on("error", () => resolve(-1));
+    ff.on("close", (code) => resolve(code ?? -1));
+  });
+  ff.stdin.on("error", () => {
+  });
+  const stop = async (code) => {
+    ff.kill("SIGKILL");
+    ff.stdin.destroy();
+    await finished;
+    rmSync2(file, { force: true });
+    for (const f of readdirSync2(dir)) if (/^q_f\d+\.png$/.test(f)) rmSync2(path6.join(dir, f), { force: true });
+    return code;
+  };
+  let n = 0;
+  for (let from = a; from <= b; from += QUICK_CHUNK) {
+    const to = Math.min(b, from + QUICK_CHUNK - 1);
+    const code = `var c = AE.comp(${jsstr(comp)}), fr = [];
+for (var f = ${from}; f <= ${to}; f++) { fr.push(f); }
 AE.snap(c, fr, ${jsstr(dir)}, "q", ${jsstr(res)});
 `;
-  const r = await runSnippet("export", "quick", code, { undo: false, label: "ae export", quiet: true, snapTimeout: timeout ?? Math.max(SNAP_TIMEOUT, 600) });
-  if (r.code) return r.code;
-  const log = readLog(r.log).split("\n");
-  const pngs = log.filter((l) => l.startsWith("PNG ")).map((l) => l.slice(4));
-  const fps = Number(log.find((l) => l.startsWith("FPS "))?.slice(4));
-  if (!pngs.length || !(fps > 0)) {
-    err(`ae: no frames came back (log: ${r.log})`);
+    const r = await runSnippet("export", "quick", code, { undo: false, label: "ae export", quiet: true, snapTimeout: timeout ?? Math.max(SNAP_TIMEOUT, 600) });
+    if (r.code) return stop(r.code);
+    const pngs = readLog(r.log).split("\n").filter((l) => l.startsWith("PNG ")).map((l) => l.slice(4));
+    if (pngs.length !== to - from + 1) {
+      err(`ae: frames ${from}..${to}: ${pngs.length} came back (log: ${r.log})`);
+      return stop(1);
+    }
+    for (const png of pngs) {
+      if (!ff.stdin.write(readFileSync3(png))) await Promise.race([once(ff.stdin, "drain").catch(() => {
+      }), finished]);
+      rmSync2(png, { force: true });
+    }
+    n += pngs.length;
+    if (b - a + 1 > QUICK_CHUNK) err(`ae: ${n} of ${b - a + 1} frames`);
+  }
+  ff.stdin.end();
+  if (await finished !== 0 || !isFile(file)) {
+    err(`ae: ffmpeg could not join the ${n} frames`);
     return 1;
   }
-  const list2 = path6.join(dir, "list.txt");
-  const q = (f) => "file '" + f.replace(/'/g, "'\\''") + "'";
-  writeFileSync3(list2, "ffconcat version 1.0\n" + pngs.map((f) => `${q(f)}
-duration ${(1 / fps).toFixed(6)}
-`).join(""));
-  const m = run("ffmpeg", ["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", list2, "-frames:v", String(pngs.length), "-r", String(fps), "-c:v", "png", "-pix_fmt", "rgba", file], { stdio: ["ignore", "inherit", "inherit"] });
-  for (const f of pngs) rmSync2(f, { force: true });
-  if (m.status !== 0 || !isFile(file)) {
-    err(`ae: ffmpeg could not join the ${pngs.length} frames`);
-    return 1;
-  }
-  err(`ae: ${pngs.length} frames at ${+fps.toFixed(3)} fps`);
+  err(`ae: ${n} frames at ${+fps.toFixed(3)} fps`);
   return file;
 }
 function encode(preset, input, output, fit, stats = false) {
@@ -7419,7 +7456,7 @@ async function exportWithAme(comp, preset, target, span, timeout, wait) {
 }
 
 // src/commands/inspect.ts
-import { mkdirSync as mkdirSync5, readFileSync as readFileSync3, renameSync } from "node:fs";
+import { mkdirSync as mkdirSync5, readFileSync as readFileSync4, renameSync } from "node:fs";
 import path8 from "node:path";
 
 // src/commands/media.ts
@@ -7597,7 +7634,7 @@ async function cmdSnap(argv) {
   return 0;
 }
 function cropPng(file, region, compW) {
-  const b = readFileSync3(file);
+  const b = readFileSync4(file);
   const w = b.readUInt32BE(16), h = b.readUInt32BE(20);
   const tmp = file.replace(/\.png$/, ".crop.png");
   const r = run("ffmpeg", ["-v", "error", "-y", "-i", file, "-vf", cropFilter(region, compW > 0 ? w / compW : 1, w, h), "-frames:v", "1", "-update", "1", tmp], { stdio: ["ignore", "inherit", "inherit"] });
@@ -7677,7 +7714,7 @@ function humanSize(n) {
 }
 
 // src/commands/script.ts
-import { mkdirSync as mkdirSync7, readFileSync as readFileSync4, writeFileSync as writeFileSync4 } from "node:fs";
+import { mkdirSync as mkdirSync7, readFileSync as readFileSync5, writeFileSync as writeFileSync3 } from "node:fs";
 import path10 from "node:path";
 
 // src/diff.ts
@@ -7796,7 +7833,7 @@ async function cmdRun(argv) {
   let undo;
   if (p.opts["--ro"]) undo = false;
   else if (p.opts["--undo"]) undo = true;
-  else undo = !/AE\.(run|peek)\s*\(|app\.beginUndoGroup\s*\(/.test(readFileSync4(script, "utf8"));
+  else undo = !/AE\.(run|peek)\s*\(|app\.beginUndoGroup\s*\(/.test(readFileSync5(script, "utf8"));
   const timeout = p.opts["--timeout"] ? Number(p.opts["--timeout"]) : void 0;
   const abDir = path10.join(WORK, "ab", ab.replace(/[^A-Za-z0-9_-]/g, "_"));
   let beforeCells = [];
@@ -7810,7 +7847,7 @@ async function cmdRun(argv) {
   if (diff) mkdirSync7(diffDir, { recursive: true });
   const code = await runJsx(script, log, { undo, label: path10.basename(script), timeout, rollback: !p.opts["--no-rollback"], exprCheck: !p.opts["--ro"], diff });
   if (diff && (code === 0 || code === 1) && isFile(diff.before) && isFile(diff.after)) {
-    const lines = diffSnapshots(parseSnapshot(readFileSync4(diff.before, "utf8")), parseSnapshot(readFileSync4(diff.after, "utf8")));
+    const lines = diffSnapshots(parseSnapshot(readFileSync5(diff.before, "utf8")), parseSnapshot(readFileSync5(diff.after, "utf8")));
     out(lines.length ? "DIFF\n" + lines.join("\n") : "DIFF no changes");
   }
   if (ab && code === 0) {
@@ -7835,7 +7872,7 @@ async function cmdEval(argv) {
   const dir = path10.join(WORK, "eval");
   mkdirSync7(dir, { recursive: true });
   const f = path10.join(dir, "eval.jsx");
-  writeFileSync4(f, evalScript(code));
+  writeFileSync3(f, evalScript(code));
   return runJsx(f, path10.join(dir, "eval.log"), { undo, label: "ae eval", rollback, exprCheck: undo });
 }
 async function cmdCheck(argv) {
@@ -7856,7 +7893,7 @@ async function cmdCheck(argv) {
 }
 
 // src/commands/setup.ts
-import { mkdirSync as mkdirSync8, readdirSync as readdirSync4, readFileSync as readFileSync5 } from "node:fs";
+import { mkdirSync as mkdirSync8, readdirSync as readdirSync4, readFileSync as readFileSync6 } from "node:fs";
 import os from "node:os";
 import path11 from "node:path";
 async function cmdDoctor() {
@@ -7886,7 +7923,7 @@ async function cmdDoctor() {
   else warn(`'${app2}' not found in /Applications (set AE_APP to the app name)`);
   const prefs = prefsFile(app2);
   if (prefs) {
-    const text = readFileSync5(prefs, "utf8").replace(/\r/g, "\n");
+    const text = readFileSync6(prefs, "utf8").replace(/\r/g, "\n");
     const m = /"Pref_SCRIPTING_FILE_NETWORK_SECURITY" = "?(\d+)"?/.exec(text);
     if (m && Number(m[1]) === 1) ok(`scripts may write files (prefs ${path11.basename(prefs)})`);
     else if (m) fail(`scripts may not write files, so ae never sees the log. In AE: ${pref}`);
@@ -7999,7 +8036,7 @@ ${T}.comment = "";
 }
 async function cmdCompletion(argv) {
   if (argv[0] !== "zsh") die('usage: ae completion zsh   (then add  eval "$(ae completion zsh)"  to ~/.zshrc)');
-  process.stdout.write(readFileSync5(path11.join(TOOLS, "completions", "_ae"), "utf8"));
+  process.stdout.write(readFileSync6(path11.join(TOOLS, "completions", "_ae"), "utf8"));
   return 0;
 }
 async function cmdNames(argv) {
@@ -8022,13 +8059,13 @@ function looksLikeExtendScript(src) {
 async function cmdHook() {
   let input = {};
   try {
-    input = JSON.parse(readFileSync5(0, "utf8") || "{}");
+    input = JSON.parse(readFileSync6(0, "utf8") || "{}");
   } catch {
     return 0;
   }
   const file = input.tool_input?.file_path ?? "";
   if (!file.endsWith(".jsx") || file.includes(`${path11.sep}node_modules${path11.sep}`) || !isFile(file)) return 0;
-  const src = readFileSync5(file, "utf8").replace(/^﻿/, "");
+  const src = readFileSync6(file, "utf8").replace(/^﻿/, "");
   if (!looksLikeExtendScript(src)) return 0;
   const { errors, warnings } = check(src, path11.basename(file), LIB);
   if (errors.length) {
@@ -8047,7 +8084,7 @@ async function cmdHook() {
 import path13 from "node:path";
 
 // src/plot.ts
-import { mkdirSync as mkdirSync9, renameSync as renameSync2, rmSync as rmSync4, writeFileSync as writeFileSync5 } from "node:fs";
+import { mkdirSync as mkdirSync9, renameSync as renameSync2, rmSync as rmSync4, writeFileSync as writeFileSync4 } from "node:fs";
 import path12 from "node:path";
 import { deflateSync } from "node:zlib";
 var BG = [24, 24, 24];
@@ -8186,11 +8223,11 @@ function renderChart(file, ch) {
   const png = encodePng(W, H, r.data);
   const font2 = labelFont();
   if (!font2 || !has("ffmpeg")) {
-    writeFileSync5(file, png);
+    writeFileSync4(file, png);
     return false;
   }
   const plain = file.replace(/\.png$/i, "") + ".plain.png";
-  writeFileSync5(plain, png);
+  writeFileSync4(plain, png);
   const safe = (s2) => s2.replace(/[^A-Za-z0-9 ._#=+/()-]/g, "_");
   const vf = labels.map((l) => `drawtext=fontfile='${font2}':text='${safe(l.text)}':x=${Math.round(l.x)}:y=${Math.round(l.y)}:fontsize=${l.size}:fontcolor=${l.color}`).join(",");
   const res = run("ffmpeg", ["-v", "error", "-y", "-i", plain, "-vf", vf, "-frames:v", "1", "-update", "1", file]);
@@ -8318,7 +8355,7 @@ log(AE.graphData(__p, ${opt2("--from")}, ${opt2("--to")}, ${opt2("--step")}));
 }
 
 // src/commands/project.ts
-import { mkdirSync as mkdirSync10, readFileSync as readFileSync6, writeFileSync as writeFileSync6 } from "node:fs";
+import { mkdirSync as mkdirSync10, readFileSync as readFileSync7, writeFileSync as writeFileSync5 } from "node:fs";
 import path14 from "node:path";
 var compExpr = (name) => `AE.comp(${name ? jsstr(name) : "null"})`;
 async function cmdSel(argv) {
@@ -8381,17 +8418,17 @@ async function cmdFind(argv) {
 }
 var EFFECTS_CACHE = path14.join(WORK, "effects.tsv");
 async function loadEffects(refresh) {
-  if (!refresh && isFile(EFFECTS_CACHE)) return parseEffects(readFileSync6(EFFECTS_CACHE, "utf8"));
+  if (!refresh && isFile(EFFECTS_CACHE)) return parseEffects(readFileSync7(EFFECTS_CACHE, "utf8"));
   if (!aeRunning() && isFile(EFFECTS_CACHE)) {
     err("ae: AE is not running; using the cached effect list");
-    return parseEffects(readFileSync6(EFFECTS_CACHE, "utf8"));
+    return parseEffects(readFileSync7(EFFECTS_CACHE, "utf8"));
   }
   const code = 'var __e = app.effects; log("V\\t" + app.version); for (var __i = 0; __i < __e.length; __i++) { log("E\\t" + __e[__i].matchName + "\\t" + __e[__i].displayName + "\\t" + __e[__i].category); }\n';
   const r = await runSnippet("effects", "effects", code, { undo: false, label: "ae effects", quiet: true });
   if (r.code) return r.code;
   const text = readLog(r.log);
   mkdirSync10(WORK, { recursive: true });
-  writeFileSync6(EFFECTS_CACHE, text);
+  writeFileSync5(EFFECTS_CACHE, text);
   return parseEffects(text);
 }
 function parseEffects(text) {
@@ -8421,8 +8458,8 @@ async function cmdEffects(argv) {
 }
 
 // src/mcp.ts
-import { spawn as spawn2 } from "node:child_process";
-import { mkdirSync as mkdirSync11, readFileSync as readFileSync7, statSync as statSync5, writeFileSync as writeFileSync7 } from "node:fs";
+import { spawn as spawn3 } from "node:child_process";
+import { mkdirSync as mkdirSync11, readFileSync as readFileSync8, statSync as statSync5, writeFileSync as writeFileSync6 } from "node:fs";
 import path15 from "node:path";
 import { createInterface } from "node:readline";
 var VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -8441,11 +8478,11 @@ function scriptFile(code, name, dflt) {
   const dir = path15.join(WORK, "mcp");
   mkdirSync11(dir, { recursive: true });
   const f = path15.join(dir, (s(name).replace(/[^A-Za-z0-9_-]+/g, "_") || dflt) + ".jsx");
-  writeFileSync7(f, code);
+  writeFileSync6(f, code);
   return f;
 }
 function docs() {
-  const md = readFileSync7(path15.join(TOOLS, "skills", "after-effects", "SKILL.md"), "utf8").replace(/^---\n[\s\S]*?\n---\n/, "");
+  const md = readFileSync8(path15.join(TOOLS, "skills", "after-effects", "SKILL.md"), "utf8").replace(/^---\n[\s\S]*?\n---\n/, "");
   return "In this MCP server every `ae <command>` of the reference below is a tool (ae_run runs a script, ae_snap renders frames, ...). Paths in results are on the user's Mac.\n\n" + md;
 }
 var TOOLS_LIST = [
@@ -8712,7 +8749,7 @@ var TOOLS_LIST = [
 var EXIT = { 1: "the script logged ERR", 2: "usage or lint error, nothing ran", 3: "AE is not running or did not answer (a modal dialog open in AE?)" };
 function runCli(argv) {
   return new Promise((resolve) => {
-    const child = spawn2(process.execPath, [path15.join(TOOLS, "dist", "ae.mjs"), ...argv], { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn3(process.execPath, [path15.join(TOOLS, "dist", "ae.mjs"), ...argv], { stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (d) => stdout += d);
@@ -8739,7 +8776,7 @@ async function callTool(name, args) {
     for (const f of files.slice(0, MAX_IMAGES)) {
       try {
         if (statSync5(f).size > MAX_IMAGE) continue;
-        content.push({ type: "image", data: readFileSync7(f).toString("base64"), mimeType: "image/png" });
+        content.push({ type: "image", data: readFileSync8(f).toString("base64"), mimeType: "image/png" });
       } catch {
       }
     }
@@ -8794,7 +8831,7 @@ async function cmdMcp(argv) {
   process.env.PATH = dirs.join(path15.delimiter);
   let version2 = "0";
   try {
-    version2 = JSON.parse(readFileSync7(path15.join(TOOLS, "package.json"), "utf8")).version;
+    version2 = JSON.parse(readFileSync8(path15.join(TOOLS, "package.json"), "utf8")).version;
   } catch {
   }
   const send = (m) => process.stdout.write(JSON.stringify(m) + "\n");

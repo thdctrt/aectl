@@ -1,7 +1,9 @@
 // ae export: render a comp in AE (or hand it to Media Encoder) and encode it for a destination preset.
 //   AE renders a master (ProRes 422 HQ / Lossless, with alpha for alpha presets) into the work dir, then ffmpeg
 //   encodes that master into the preset. With --ame, Media Encoder encodes with AE's H.264 template instead.
-import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 import { parseArgs, str } from "../args.ts";
 import { SNAP_TIMEOUT, WORK } from "../env.ts";
@@ -111,9 +113,21 @@ async function renderInAe(comp: string, file: string, o: RenderOpts, timeout: nu
   return written;
 }
 
+/** Frames per AE call in --quick: bounds the PNGs on disk at once, and AE answers between chunks. */
+const QUICK_CHUNK = 250;
+
+/** ffmpeg frame rate for a comp's: "30000/1001" for 29.97 and friends (a decimal one ends up as 982057/32768). */
+export function fpsArg(fps: number): string {
+  const ntsc = Math.round(fps * 1.001);
+  if (Math.abs(fps - ntsc / 1.001) < 1e-4 && Math.abs(fps - ntsc) > 1e-3) return `${ntsc * 1000}/1001`;
+  if (Math.abs(fps - Math.round(fps)) < 1e-6) return String(Math.round(fps));
+  return String(fps);
+}
+
 /**
- * The quick master: every frame of the span through saveFrameToPng (what `ae snap` uses: no render queue, AE is free
- * again as soon as the PNGs are written), then one PNG-in-MOV file with alpha at the comp's frame rate. No audio.
+ * The quick master: every frame of the span through saveFrameToPng (what `ae snap` uses: no render queue), in chunks
+ * of QUICK_CHUNK frames piped into one ffmpeg that writes a PNG-in-MOV file with alpha at the comp's frame rate. Each
+ * chunk's PNGs are deleted once ffmpeg has them, so any length fits on disk. No audio.
  */
 async function snapMaster(comp: string, file: string, span: { full: boolean; from?: number; to?: number }, res: string, timeout?: number): Promise<string | number> {
   const dir = path.join(WORK, "export", "quick");
@@ -125,31 +139,58 @@ async function snapMaster(comp: string, file: string, span: { full: boolean; fro
       : span.full
         ? "a = 0; b = Math.round(c.duration / fd) - 1;"
         : "a = Math.round(c.workAreaStart / fd); b = Math.round((c.workAreaStart + c.workAreaDuration) / fd) - 1;";
-  const code =
-    `var c = AE.comp(${jsstr(comp)}), fd = c.frameDuration, a, b, fr = [];\n${range}\n` +
+  const head =
+    `var c = AE.comp(${jsstr(comp)}), fd = c.frameDuration, a, b;\n${range}\n` +
     `if (b < a) { throw new Error("export: empty frame range " + a + ".." + b); }\n` +
-    `if (b - a > 3000) { throw new Error("export --quick: " + (b - a + 1) + " frames is too many; use the render queue (no --quick)"); }\n` +
-    `for (var f = a; f <= b; f++) { fr.push(f); }\n` +
-    `log("FPS " + c.frameRate);\nAE.snap(c, fr, ${jsstr(dir)}, "q", ${jsstr(res)});\n`;
-  const r = await runSnippet("export", "quick", code, { undo: false, label: "ae export", quiet: true, snapTimeout: timeout ?? Math.max(SNAP_TIMEOUT, 600) });
-  if (r.code) return r.code;
-  const log = readLog(r.log).split("\n");
-  const pngs = log.filter((l) => l.startsWith("PNG ")).map((l) => l.slice(4));
-  const fps = Number(log.find((l) => l.startsWith("FPS "))?.slice(4));
-  if (!pngs.length || !(fps > 0)) {
-    err(`ae: no frames came back (log: ${r.log})`);
+    `var n = Math.round(c.duration / fd);\n` +
+    `if (a < 0 || b >= n) { throw new Error("export: frames " + a + ".." + b + " outside '" + c.name + "' (0.." + (n - 1) + ")"); }\n` +
+    `log("RANGE " + a + " " + b + " " + c.frameRate);\n`;
+  const r0 = await runSnippet("export", "quick", head, { undo: false, label: "ae export", quiet: true });
+  if (r0.code) return r0.code;
+  const [a, b, fps] = (readLog(r0.log).split("\n").find((l) => l.startsWith("RANGE ")) ?? "").slice(6).split(" ").map(Number);
+  if (!(fps > 0) || !(b >= a)) {
+    err(`ae: could not read the frame range (log: ${r0.log})`);
     return 1;
   }
-  const list = path.join(dir, "list.txt");
-  const q = (f: string) => "file '" + f.replace(/'/g, "'\\''") + "'";
-  writeFileSync(list, "ffconcat version 1.0\n" + pngs.map((f) => `${q(f)}\nduration ${(1 / fps).toFixed(6)}\n`).join(""));
-  const m = run("ffmpeg", ["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", list, "-frames:v", String(pngs.length), "-r", String(fps), "-c:v", "png", "-pix_fmt", "rgba", file], { stdio: ["ignore", "inherit", "inherit"] });
-  for (const f of pngs) rmSync(f, { force: true });
-  if (m.status !== 0 || !isFile(file)) {
-    err(`ae: ffmpeg could not join the ${pngs.length} frames`);
+
+  const ff = spawn("ffmpeg", ["-v", "error", "-y", "-f", "image2pipe", "-c:v", "png", "-framerate", fpsArg(fps), "-i", "-", "-c:v", "png", "-pix_fmt", "rgba", file], { stdio: ["pipe", "ignore", "inherit"] });
+  const finished = new Promise<number>((resolve) => {
+    ff.on("error", () => resolve(-1));
+    ff.on("close", (code) => resolve(code ?? -1));
+  });
+  ff.stdin.on("error", () => {}); // ffmpeg quit early: its exit status reports it
+  const stop = async (code: number) => {
+    ff.kill("SIGKILL"); // before closing its input, or it reports an empty file
+    ff.stdin.destroy();
+    await finished;
+    rmSync(file, { force: true });
+    for (const f of readdirSync(dir)) if (/^q_f\d+\.png$/.test(f)) rmSync(path.join(dir, f), { force: true });
+    return code;
+  };
+  let n = 0;
+  for (let from = a; from <= b; from += QUICK_CHUNK) {
+    const to = Math.min(b, from + QUICK_CHUNK - 1);
+    const code = `var c = AE.comp(${jsstr(comp)}), fr = [];\nfor (var f = ${from}; f <= ${to}; f++) { fr.push(f); }\nAE.snap(c, fr, ${jsstr(dir)}, "q", ${jsstr(res)});\n`;
+    const r = await runSnippet("export", "quick", code, { undo: false, label: "ae export", quiet: true, snapTimeout: timeout ?? Math.max(SNAP_TIMEOUT, 600) });
+    if (r.code) return stop(r.code);
+    const pngs = readLog(r.log).split("\n").filter((l) => l.startsWith("PNG ")).map((l) => l.slice(4));
+    if (pngs.length !== to - from + 1) {
+      err(`ae: frames ${from}..${to}: ${pngs.length} came back (log: ${r.log})`);
+      return stop(1);
+    }
+    for (const png of pngs) {
+      if (!ff.stdin.write(readFileSync(png))) await Promise.race([once(ff.stdin, "drain").catch(() => {}), finished]);
+      rmSync(png, { force: true });
+    }
+    n += pngs.length;
+    if (b - a + 1 > QUICK_CHUNK) err(`ae: ${n} of ${b - a + 1} frames`);
+  }
+  ff.stdin.end();
+  if ((await finished) !== 0 || !isFile(file)) {
+    err(`ae: ffmpeg could not join the ${n} frames`);
     return 1;
   }
-  err(`ae: ${pngs.length} frames at ${+fps.toFixed(3)} fps`);
+  err(`ae: ${n} frames at ${+fps.toFixed(3)} fps`);
   return file;
 }
 

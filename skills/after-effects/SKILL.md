@@ -121,7 +121,7 @@ ae mcp                                                       # the same tools as
   existing file needs `--force`. AE is busy until its render finishes. Prints `EXPORT <path>` and a probe line
   (size, fps, length, codec, alpha, audio): check it matches what the user asked for. `--quick` takes the frames with
   `saveFrameToPng` instead (the render queue is not touched, `--res half|quarter` for fast previews of heavy comps; no
-  audio, at most 3000 frames). Map requests to presets:
+  audio; any length, in chunks of 250 frames). Map requests to presets:
 
   | the user says | preset |
   |---|---|

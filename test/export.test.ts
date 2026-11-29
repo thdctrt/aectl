@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
-import { describe as describeFile, encode } from "../src/commands/export.ts";
+import { describe as describeFile, encode, fpsArg } from "../src/commands/export.ts";
 import { probeVideo } from "../src/media.ts";
 import { aspectMismatch, ffmpegArgs, findPreset, listPresets, presetNames, PRESETS, videoFilter, type Preset } from "../src/presets.ts";
 
@@ -155,5 +155,17 @@ describe("ae export arguments", () => {
     const r = ae(["export", "Main", "--out", path.join(d, "x.mp4")]);
     expect(r.code).toBe(3);
     expect(r.err).toContain("is not running");
+  });
+});
+
+describe("fpsArg", () => {
+  it("gives ffmpeg exact NTSC rates, whole numbers and the rest as they are", () => {
+    expect(fpsArg(29.97002997)).toBe("30000/1001");
+    expect(fpsArg(29.97)).toBe("30000/1001");
+    expect(fpsArg(23.976)).toBe("24000/1001");
+    expect(fpsArg(59.94)).toBe("60000/1001");
+    expect(fpsArg(25)).toBe("25");
+    expect(fpsArg(30)).toBe("30");
+    expect(fpsArg(12.5)).toBe("12.5");
   });
 });
