@@ -1,7 +1,8 @@
 // Generated from src/ by pnpm build. Do not edit.
 
 // src/util.ts
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { availableParallelism } from "node:os";
 import { existsSync, statSync } from "node:fs";
 import path from "node:path";
 var Exit = class extends Error {
@@ -30,6 +31,25 @@ function run(cmd, args, opts = {}) {
     stdout: String(r.stdout ?? ""),
     stderr: String(r.stderr ?? (r.error ? r.error.message : ""))
   };
+}
+function runAsync(cmd, args) {
+  return new Promise((resolve) => {
+    const c = spawn(cmd, args, { stdio: ["ignore", "ignore", "inherit"] });
+    c.on("error", () => resolve(-1));
+    c.on("close", (code) => resolve(code ?? -1));
+  });
+}
+async function pool(items, fn, limit = availableParallelism()) {
+  const res = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i2 = next++;
+      res[i2] = await fn(items[i2], i2);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
+  return res;
 }
 var whichCache = /* @__PURE__ */ new Map();
 function has(cmd) {
@@ -119,32 +139,52 @@ function decodeMono(file, from = 0, dur) {
   const b = r.stdout;
   return new Float32Array(b.buffer, b.byteOffset, Math.floor(b.length / 4));
 }
+var fftTables = /* @__PURE__ */ new Map();
+function tables(n) {
+  let t = fftTables.get(n);
+  if (!t) {
+    const rev = new Uint32Array(n);
+    for (let i2 = 1, j = 0; i2 < n; i2++) {
+      let bit = n >> 1;
+      for (; j & bit; bit >>= 1) j ^= bit;
+      j ^= bit;
+      rev[i2] = j;
+    }
+    const cos = new Float64Array(n / 2), sin = new Float64Array(n / 2);
+    for (let k = 0; k < n / 2; k++) {
+      cos[k] = Math.cos(-2 * Math.PI * k / n);
+      sin[k] = Math.sin(-2 * Math.PI * k / n);
+    }
+    t = { rev, cos, sin };
+    fftTables.set(n, t);
+  }
+  return t;
+}
 function fft(re, im) {
   const n = re.length;
-  for (let i2 = 1, j = 0; i2 < n; i2++) {
-    let bit = n >> 1;
-    for (; j & bit; bit >>= 1) j ^= bit;
-    j ^= bit;
+  const { rev, cos, sin } = tables(n);
+  for (let i2 = 1; i2 < n; i2++) {
+    const j = rev[i2];
     if (i2 < j) {
-      [re[i2], re[j]] = [re[j], re[i2]];
-      [im[i2], im[j]] = [im[j], im[i2]];
+      let t = re[i2];
+      re[i2] = re[j];
+      re[j] = t;
+      t = im[i2];
+      im[i2] = im[j];
+      im[j] = t;
     }
   }
   for (let len = 2; len <= n; len <<= 1) {
-    const ang = -2 * Math.PI / len;
-    const wr = Math.cos(ang), wi = Math.sin(ang);
+    const half = len >> 1, stride = n / len;
     for (let i2 = 0; i2 < n; i2 += len) {
-      let cr = 1, ci = 0;
-      for (let k = 0; k < len / 2; k++) {
-        const a = i2 + k, b = a + len / 2;
+      for (let k = 0; k < half; k++) {
+        const a = i2 + k, b = a + half;
+        const cr = cos[k * stride], ci = sin[k * stride];
         const tr = re[b] * cr - im[b] * ci, ti = re[b] * ci + im[b] * cr;
         re[b] = re[a] - tr;
         im[b] = im[a] - ti;
         re[a] += tr;
         im[a] += ti;
-        const nr = cr * wr - ci * wi;
-        ci = cr * wi + ci * wr;
-        cr = nr;
       }
     }
   }
@@ -169,7 +209,7 @@ function novelty(x) {
     fft(re, im);
     let s2 = 0;
     for (let k = 0; k < N / 2; k++) {
-      cur[k] = Math.log1p(100 * Math.hypot(re[k], im[k]));
+      cur[k] = Math.log1p(100 * Math.sqrt(re[k] * re[k] + im[k] * im[k]));
       if (f > 0 && cur[k] > prev[k]) s2 += cur[k] - prev[k];
     }
     flux[f] = s2;
@@ -185,9 +225,11 @@ function novelty(x) {
   }
   return nov;
 }
-function onsets(input, o = {}) {
+function noveltyOf(input) {
+  return novelty(padded(input));
+}
+function onsets(input, o = {}, nov = noveltyOf(input)) {
   const x = padded(input);
-  const nov = novelty(x);
   const frames = nov.length;
   if (frames < 3) return [];
   let max = 0;
@@ -235,8 +277,7 @@ function loudness(x, step) {
   }
   return out2;
 }
-function tempo(input) {
-  const raw = novelty(padded(input));
+function tempo(input, raw = noveltyOf(input)) {
   const nov = new Float64Array(raw.length);
   for (let i2 = 0; i2 < raw.length; i2++) {
     let s2 = 0;
@@ -6418,10 +6459,10 @@ function aeMembers(libPath) {
   libMembers = names;
   return names;
 }
-function suggest(name, pool) {
+function suggest(name, pool2) {
   let best = null;
   let bestD = Infinity;
-  for (const cand of pool) {
+  for (const cand of pool2) {
     if (cand.startsWith("_")) continue;
     const d = cand.toLowerCase() === name.toLowerCase() ? 0 : distance(name, cand);
     if (d < bestD) {
@@ -6853,12 +6894,13 @@ function analyse(pl, o) {
   const pre = Math.min(srcFrom, 0.5);
   const x = decodeMono(pl.file, srcFrom - pre, srcDur + pre);
   const toFrame = (t) => (pl.start + (srcFrom + t) * pl.stretch) * pl.fps;
-  const hits = onsets(x, { minGap: (o.minGap ?? 3) / pl.fps / pl.stretch, threshold: o.threshold }).map((h) => ({ frame: Math.round(toFrame(h.t - pre)), strength: h.strength })).filter((h) => h.frame >= from && h.frame < to);
+  const nov = noveltyOf(x);
+  const hits = onsets(x, { minGap: (o.minGap ?? 3) / pl.fps / pl.stretch, threshold: o.threshold }, nov).map((h) => ({ frame: Math.round(toFrame(h.t - pre)), strength: h.strength })).filter((h) => h.frame >= from && h.frame < to);
   const max = Math.max(0, ...hits.map((h) => h.strength));
   for (const h of hits) h.strength = max > 0 ? h.strength / max : 0;
   const body = x.subarray(Math.round(pre * SR));
   const env = o.env ? loudness(body, 1 / pl.fps / pl.stretch).map((db, i2) => ({ frame: Math.round(toFrame(i2 / pl.fps / pl.stretch)), db })) : [];
-  const bpm = tempo(x) / pl.stretch;
+  const bpm = tempo(x, nov) / pl.stretch;
   return { from, to, hits, env, bpm: isNaN(bpm) ? NaN : Math.round(bpm * 10) / 10 };
 }
 async function cmdBeats(argv) {
@@ -6973,29 +7015,35 @@ function makeSheet(outFile, cols, cellWidth, cells) {
   if (r.status !== 0) die(`ffmpeg failed building ${outFile}`);
 }
 function probeVideo(file) {
-  const r = run("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,r_frame_rate,avg_frame_rate,nb_frames,codec_name,pix_fmt:format=duration", "-of", "default=nw=1", file]);
-  const v = {};
-  for (const l of r.stdout.split("\n")) {
-    const i2 = l.indexOf("=");
-    if (i2 > 0) v[l.slice(0, i2)] = l.slice(i2 + 1);
+  const r = run("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type,width,height,r_frame_rate,avg_frame_rate,nb_frames,codec_name,pix_fmt:stream_tags=alpha_mode:stream_side_data=rotation:format=duration", "-of", "json", file]);
+  let j = {};
+  try {
+    j = JSON.parse(r.stdout);
+  } catch {
   }
+  const streams = j.streams ?? [];
+  const v = streams.find((s3) => s3.codec_type === "video") ?? {};
+  const a = streams.find((s3) => s3.codec_type === "audio");
+  const rot = (v.side_data_list ?? []).find((d) => d.rotation !== void 0)?.rotation;
+  const s2 = (k) => v[k] === void 0 ? "" : String(v[k]);
   return {
-    width: v.width ?? "",
-    height: v.height ?? "",
-    rFrameRate: v.r_frame_rate ?? "",
-    avgFrameRate: v.avg_frame_rate ?? "",
-    nbFrames: v.nb_frames ?? "",
-    codec: v.codec_name ?? "",
-    pixFmt: v.pix_fmt ?? "",
-    duration: v.duration ?? ""
+    width: s2("width"),
+    height: s2("height"),
+    rFrameRate: s2("r_frame_rate"),
+    avgFrameRate: s2("avg_frame_rate"),
+    nbFrames: s2("nb_frames"),
+    codec: s2("codec_name"),
+    pixFmt: s2("pix_fmt"),
+    duration: j.format?.duration ?? "",
+    alphaMode: String(v.tags?.alpha_mode ?? ""),
+    rotation: rot === void 0 ? "" : String(rot),
+    audio: !!a,
+    audioCodec: a?.codec_name === void 0 ? "" : String(a.codec_name)
   };
 }
 function rate(r) {
   const [a, b] = r.split("/").map(Number);
   return b > 0 ? a / b : NaN;
-}
-function hasAudio(file) {
-  return run("ffprobe", ["-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_name", "-of", "csv=p=0", file]).stdout.trim() !== "";
 }
 function readRgba(file) {
   need("ffmpeg");
@@ -7286,7 +7334,7 @@ function encode(preset, input, output, fit, stats = false) {
   if (aspectMismatch(preset, inW, inH)) {
     err(`ae: ${inW}x${inH} does not match ${preset.name} (${preset.width}x${preset.height}): ` + (fit === "crop" ? "cropped to fill the frame" : "letterboxed; add --fit crop to fill the frame instead"));
   }
-  const r = run("ffmpeg", ffmpegArgs(preset, input, output, { inW, inH, fit, hasAudio: hasAudio(input), stats }), { stdio: ["ignore", "inherit", "inherit"] });
+  const r = run("ffmpeg", ffmpegArgs(preset, input, output, { inW, inH, fit, hasAudio: v.audio, stats }), { stdio: ["ignore", "inherit", "inherit"] });
   if (r.status !== 0) {
     err(`ae: ffmpeg failed encoding ${output}`);
     return 1;
@@ -7296,10 +7344,10 @@ function encode(preset, input, output, fit, stats = false) {
 function describe(file) {
   const v = probeVideo(file);
   const fps = rate(v.avgFrameRate);
-  const vp9Alpha = run("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream_tags=alpha_mode", "-of", "csv=p=0", file]).stdout.trim() === "1";
+  const vp9Alpha = v.alphaMode === "1";
   const alpha = /^(yuva|rgba|argb|bgra|abgr|gbrap|ya)/.test(v.pixFmt) || v.pixFmt === "pal8" || vp9Alpha;
   const dur = Number(v.duration);
-  return `${v.width}x${v.height} ${isNaN(fps) ? "?" : +fps.toFixed(3)}fps ${isNaN(dur) ? "?" : dur.toFixed(2)}s ${v.codec} ${v.pixFmt}${alpha ? " (alpha)" : ""} audio=${hasAudio(file) ? "yes" : "no"} size=${(statSync3(file).size / 1048576).toFixed(1)}MB`;
+  return `${v.width}x${v.height} ${isNaN(fps) ? "?" : +fps.toFixed(3)}fps ${isNaN(dur) ? "?" : dur.toFixed(2)}s ${v.codec} ${v.pixFmt}${alpha ? " (alpha)" : ""} audio=${v.audio ? "yes" : "no"} size=${(statSync3(file).size / 1048576).toFixed(1)}MB`;
 }
 function ameInstalled() {
   try {
@@ -7366,8 +7414,8 @@ async function cmdProbe(argv) {
   const vid = p.pos[p.pos.length - 1];
   if (!vid || !isFile(vid)) die("usage: ae probe video.mp4 [--fps N]");
   const v = probeVideo(vid);
-  const rot = run("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream_side_data=rotation", "-of", "default=nw=1:nk=1", vid]).stdout.split("\n")[0].trim();
-  const aud = run("ffprobe", ["-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_name", "-of", "csv=p=0", vid]).stdout.split("\n")[0].trim();
+  const rot = v.rotation;
+  const aud = v.audioCodec;
   const fmt2 = (n) => isNaN(n) ? "?" : n.toFixed(3);
   out(`file=${vid}`);
   out(`width=${v.width} height=${v.height}${rot ? " rotation=" + rot : ""}`);
@@ -7395,16 +7443,15 @@ async function cmdFrames(argv) {
   mkdirSync4(dir, { recursive: true });
   for (const f of readdirSync3(dir)) if (/^cell_.*\.png$/.test(f)) rmSync3(path7.join(dir, f), { force: true });
   const sheet = abspath(str(p, "--out") || path7.join(WORK, "frames", base2 + "_sheet.png"));
-  const cells = [];
-  for (let i2 = 0; i2 < n; i2++) {
+  const cells = Array.from({ length: n }, (_, i2) => {
     const t = (from + (to - from) * (i2 + 0.5) / n).toFixed(3);
     const sf = isNaN(fps) ? "?" : String(Math.floor(Number(t) * fps + 0.5));
-    const png = path7.join(dir, `cell_${String(i2).padStart(3, "0")}.png`);
-    const r = run("ffmpeg", ["-v", "error", "-y", "-ss", t, "-i", vid, "-frames:v", "1", "-vf", `scale=${width}:-2`, "-update", "1", png], { stdio: ["ignore", "inherit", "inherit"] });
-    if (r.status !== 0) die(`ffmpeg failed at t=${t}`);
-    out(`${String(i2).padStart(2)}  t=${t}s  srcframe=${sf}`);
-    cells.push({ label: `${i2}  ${t}s  f${sf}`, file: png });
-  }
+    return { i: i2, t, sf, label: `${i2}  ${t}s  f${sf}`, file: path7.join(dir, `cell_${String(i2).padStart(3, "0")}.png`) };
+  });
+  const codes = await pool(cells, (c) => runAsync("ffmpeg", ["-v", "error", "-y", "-ss", c.t, "-i", vid, "-frames:v", "1", "-vf", `scale=${width}:-2`, "-update", "1", c.file]));
+  const bad = codes.findIndex((c) => c !== 0);
+  if (bad >= 0) die(`ffmpeg failed at t=${cells[bad].t}`);
+  for (const c of cells) out(`${String(c.i).padStart(2)}  t=${c.t}s  srcframe=${c.sf}`);
   makeSheet(sheet, int(p, "--cols", 4), width, cells);
   out("SHEET " + sheet);
   return 0;
@@ -8348,7 +8395,7 @@ async function cmdEffects(argv) {
 }
 
 // src/mcp.ts
-import { spawn } from "node:child_process";
+import { spawn as spawn2 } from "node:child_process";
 import { mkdirSync as mkdirSync11, readFileSync as readFileSync7, statSync as statSync5, writeFileSync as writeFileSync7 } from "node:fs";
 import path15 from "node:path";
 import { createInterface } from "node:readline";
@@ -8639,7 +8686,7 @@ var TOOLS_LIST = [
 var EXIT = { 1: "the script logged ERR", 2: "usage or lint error, nothing ran", 3: "AE is not running or did not answer (a modal dialog open in AE?)" };
 function runCli(argv) {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [path15.join(TOOLS, "dist", "ae.mjs"), ...argv], { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn2(process.execPath, [path15.join(TOOLS, "dist", "ae.mjs"), ...argv], { stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (d) => stdout += d);

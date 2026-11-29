@@ -20,33 +20,51 @@ export function decodeMono(file: string, from = 0, dur?: number): Float32Array {
   return new Float32Array(b.buffer, b.byteOffset, Math.floor(b.length / 4));
 }
 
+/** Bit-reversal permutation and twiddle factors for an FFT of length n, built once per length. */
+const fftTables = new Map<number, { rev: Uint32Array; cos: Float64Array; sin: Float64Array }>();
+function tables(n: number) {
+  let t = fftTables.get(n);
+  if (!t) {
+    const rev = new Uint32Array(n);
+    for (let i = 1, j = 0; i < n; i++) {
+      let bit = n >> 1;
+      for (; j & bit; bit >>= 1) j ^= bit;
+      j ^= bit;
+      rev[i] = j;
+    }
+    const cos = new Float64Array(n / 2), sin = new Float64Array(n / 2);
+    for (let k = 0; k < n / 2; k++) {
+      cos[k] = Math.cos((-2 * Math.PI * k) / n);
+      sin[k] = Math.sin((-2 * Math.PI * k) / n);
+    }
+    t = { rev, cos, sin };
+    fftTables.set(n, t);
+  }
+  return t;
+}
+
 /** In-place radix-2 FFT of (re, im), length a power of two. */
 function fft(re: Float64Array, im: Float64Array): void {
   const n = re.length;
-  for (let i = 1, j = 0; i < n; i++) {
-    let bit = n >> 1;
-    for (; j & bit; bit >>= 1) j ^= bit;
-    j ^= bit;
+  const { rev, cos, sin } = tables(n);
+  for (let i = 1; i < n; i++) {
+    const j = rev[i];
     if (i < j) {
-      [re[i], re[j]] = [re[j], re[i]];
-      [im[i], im[j]] = [im[j], im[i]];
+      let t = re[i]; re[i] = re[j]; re[j] = t;
+      t = im[i]; im[i] = im[j]; im[j] = t;
     }
   }
   for (let len = 2; len <= n; len <<= 1) {
-    const ang = (-2 * Math.PI) / len;
-    const wr = Math.cos(ang), wi = Math.sin(ang);
+    const half = len >> 1, stride = n / len;
     for (let i = 0; i < n; i += len) {
-      let cr = 1, ci = 0;
-      for (let k = 0; k < len / 2; k++) {
-        const a = i + k, b = a + len / 2;
+      for (let k = 0; k < half; k++) {
+        const a = i + k, b = a + half;
+        const cr = cos[k * stride], ci = sin[k * stride];
         const tr = re[b] * cr - im[b] * ci, ti = re[b] * ci + im[b] * cr;
         re[b] = re[a] - tr;
         im[b] = im[a] - ti;
         re[a] += tr;
         im[a] += ti;
-        const nr = cr * wr - ci * wi;
-        ci = cr * wi + ci * wr;
-        cr = nr;
       }
     }
   }
@@ -68,7 +86,7 @@ function padded(input: Float32Array): Float32Array {
  * Novelty per 11.6 ms step: the spectral flux (summed rise of the log spectrum from one step to the next) minus its
  * local average over about half a second. Peaks are onsets; its periodicity is the tempo.
  */
-export function novelty(x: Float32Array): Float64Array {
+function novelty(x: Float32Array): Float64Array {
   const frames = Math.max(0, Math.floor((x.length - N) / HOP) + 1);
   const win = new Float64Array(N);
   for (let i = 0; i < N; i++) win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / N);
@@ -83,7 +101,7 @@ export function novelty(x: Float32Array): Float64Array {
     fft(re, im);
     let s = 0;
     for (let k = 0; k < N / 2; k++) {
-      cur[k] = Math.log1p(100 * Math.hypot(re[k], im[k]));
+      cur[k] = Math.log1p(100 * Math.sqrt(re[k] * re[k] + im[k] * im[k]));
       if (f > 0 && cur[k] > prev[k]) s += cur[k] - prev[k];
     }
     flux[f] = s;
@@ -100,13 +118,17 @@ export function novelty(x: Float32Array): Float64Array {
   return nov;
 }
 
+/** The novelty of the samples, to compute once and share between `onsets` and `tempo` (the FFT pass is most of their cost). */
+export function noveltyOf(input: Float32Array): Float64Array {
+  return novelty(padded(input));
+}
+
 /**
  * Onsets (note attacks, hits): peaks of the novelty at least `minGap` seconds apart and above `threshold` x the
  * strongest, each moved to where its attack starts.
  */
-export function onsets(input: Float32Array, o: { minGap?: number; threshold?: number } = {}): Onset[] {
+export function onsets(input: Float32Array, o: { minGap?: number; threshold?: number } = {}, nov: Float64Array = noveltyOf(input)): Onset[] {
   const x = padded(input);
-  const nov = novelty(x);
   const frames = nov.length;
   if (frames < 3) return [];
   let max = 0;
@@ -164,9 +186,8 @@ export function loudness(x: Float32Array, step: number): number[] {
  * 2.5 s of audio or no clear pulse. Octave errors (half or double the felt tempo) are possible, as with any
  * autocorrelation; 80..160 BPM is preferred slightly.
  */
-export function tempo(input: Float32Array): number {
+export function tempo(input: Float32Array, raw: Float64Array = noveltyOf(input)): number {
   // onsets are one-step spikes, and a beat period is rarely a whole number of steps: widen them first (~50 ms)
-  const raw = novelty(padded(input));
   const nov = new Float64Array(raw.length);
   for (let i = 0; i < raw.length; i++) {
     let s = 0;

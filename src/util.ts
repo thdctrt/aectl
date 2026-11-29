@@ -1,5 +1,6 @@
 // Small helpers shared by every command: errors with exit codes, process spawning, paths.
-import { spawnSync, type SpawnSyncOptions } from "node:child_process";
+import { spawn, spawnSync, type SpawnSyncOptions } from "node:child_process";
+import { availableParallelism } from "node:os";
 import { existsSync, statSync } from "node:fs";
 import path from "node:path";
 
@@ -37,6 +38,29 @@ export function run(cmd: string, args: string[], opts: SpawnSyncOptions = {}): {
     stdout: String(r.stdout ?? ""),
     stderr: String(r.stderr ?? (r.error ? r.error.message : "")),
   };
+}
+
+/** Run a program without waiting; resolves to its exit status (-1 if it could not start). stderr goes to ours. */
+export function runAsync(cmd: string, args: string[]): Promise<number> {
+  return new Promise((resolve) => {
+    const c = spawn(cmd, args, { stdio: ["ignore", "ignore", "inherit"] });
+    c.on("error", () => resolve(-1));
+    c.on("close", (code) => resolve(code ?? -1));
+  });
+}
+
+/** Map `items` through `fn` with at most `limit` (default: the CPU count) running at once; results keep their order. */
+export async function pool<T, R>(items: T[], fn: (item: T, i: number) => Promise<R>, limit = availableParallelism()): Promise<R[]> {
+  const res: R[] = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      res[i] = await fn(items[i], i);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
+  return res;
 }
 
 const whichCache = new Map<string, boolean>();

@@ -57,24 +57,39 @@ export interface VideoInfo {
   codec: string;
   pixFmt: string;
   duration: string;
+  alphaMode: string; // the alpha_mode tag ("1" when VP9 keeps alpha in a side stream), or ""
+  rotation: string; // the display matrix rotation in degrees, or ""
+  audio: boolean; // the file has an audio stream
+  audioCodec: string; // of the first audio stream, or ""
 }
 
+/** The first video stream, the duration and whether there is audio: one ffprobe call. */
 export function probeVideo(file: string): VideoInfo {
-  const r = run("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,r_frame_rate,avg_frame_rate,nb_frames,codec_name,pix_fmt:format=duration", "-of", "default=nw=1", file]);
-  const v: Record<string, string> = {};
-  for (const l of r.stdout.split("\n")) {
-    const i = l.indexOf("=");
-    if (i > 0) v[l.slice(0, i)] = l.slice(i + 1);
+  const r = run("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type,width,height,r_frame_rate,avg_frame_rate,nb_frames,codec_name,pix_fmt:stream_tags=alpha_mode:stream_side_data=rotation:format=duration", "-of", "json", file]);
+  let j: { streams?: Record<string, unknown>[]; format?: { duration?: string } } = {};
+  try {
+    j = JSON.parse(r.stdout);
+  } catch {
+    // not a media file: everything stays empty
   }
+  const streams = j.streams ?? [];
+  const v = streams.find((s) => s.codec_type === "video") ?? {};
+  const a = streams.find((s) => s.codec_type === "audio");
+  const rot = ((v.side_data_list as { rotation?: number }[] | undefined) ?? []).find((d) => d.rotation !== undefined)?.rotation;
+  const s = (k: string) => (v[k] === undefined ? "" : String(v[k]));
   return {
-    width: v.width ?? "",
-    height: v.height ?? "",
-    rFrameRate: v.r_frame_rate ?? "",
-    avgFrameRate: v.avg_frame_rate ?? "",
-    nbFrames: v.nb_frames ?? "",
-    codec: v.codec_name ?? "",
-    pixFmt: v.pix_fmt ?? "",
-    duration: v.duration ?? "",
+    width: s("width"),
+    height: s("height"),
+    rFrameRate: s("r_frame_rate"),
+    avgFrameRate: s("avg_frame_rate"),
+    nbFrames: s("nb_frames"),
+    codec: s("codec_name"),
+    pixFmt: s("pix_fmt"),
+    duration: j.format?.duration ?? "",
+    alphaMode: String((v.tags as Record<string, string> | undefined)?.alpha_mode ?? ""),
+    rotation: rot === undefined ? "" : String(rot),
+    audio: !!a,
+    audioCodec: a?.codec_name === undefined ? "" : String(a.codec_name),
   };
 }
 
@@ -82,10 +97,6 @@ export function probeVideo(file: string): VideoInfo {
 export function rate(r: string): number {
   const [a, b] = r.split("/").map(Number);
   return b > 0 ? a / b : NaN;
-}
-
-export function hasAudio(file: string): boolean {
-  return run("ffprobe", ["-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_name", "-of", "csv=p=0", file]).stdout.trim() !== "";
 }
 
 /** Decode an image (any format ffmpeg reads) into RGBA bytes. */

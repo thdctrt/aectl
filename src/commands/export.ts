@@ -5,7 +5,7 @@ import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs
 import path from "node:path";
 import { parseArgs, str } from "../args.ts";
 import { SNAP_TIMEOUT, WORK } from "../env.ts";
-import { hasAudio, probeVideo, rate } from "../media.ts";
+import { probeVideo, rate } from "../media.ts";
 import { aspectMismatch, ffmpegArgs, findPreset, listPresets, presetNames, type Fit, type Preset } from "../presets.ts";
 import { readLog, runSnippet } from "../runner.ts";
 import { abspath, die, err, exists, isFile, jsstr, need, out, run, sleep } from "../util.ts";
@@ -165,7 +165,7 @@ export function encode(preset: Preset, input: string, output: string, fit: Fit, 
   if (aspectMismatch(preset, inW, inH)) {
     err(`ae: ${inW}x${inH} does not match ${preset.name} (${preset.width}x${preset.height}): ` + (fit === "crop" ? "cropped to fill the frame" : "letterboxed; add --fit crop to fill the frame instead"));
   }
-  const r = run("ffmpeg", ffmpegArgs(preset, input, output, { inW, inH, fit, hasAudio: hasAudio(input), stats }), { stdio: ["ignore", "inherit", "inherit"] });
+  const r = run("ffmpeg", ffmpegArgs(preset, input, output, { inW, inH, fit, hasAudio: v.audio, stats }), { stdio: ["ignore", "inherit", "inherit"] });
   if (r.status !== 0) {
     err(`ae: ffmpeg failed encoding ${output}`);
     return 1;
@@ -178,12 +178,12 @@ export function describe(file: string): string {
   const v = probeVideo(file);
   const fps = rate(v.avgFrameRate);
   // VP9 keeps alpha in a side stream: the pixel format says yuv420p, the alpha_mode tag says alpha
-  const vp9Alpha = run("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream_tags=alpha_mode", "-of", "csv=p=0", file]).stdout.trim() === "1";
+  const vp9Alpha = v.alphaMode === "1";
   const alpha = /^(yuva|rgba|argb|bgra|abgr|gbrap|ya)/.test(v.pixFmt) || v.pixFmt === "pal8" || vp9Alpha;
   const dur = Number(v.duration);
   return (
     `${v.width}x${v.height} ${isNaN(fps) ? "?" : +fps.toFixed(3)}fps ${isNaN(dur) ? "?" : dur.toFixed(2)}s ${v.codec} ${v.pixFmt}` +
-    `${alpha ? " (alpha)" : ""} audio=${hasAudio(file) ? "yes" : "no"} size=${(statSync(file).size / 1048576).toFixed(1)}MB`
+    `${alpha ? " (alpha)" : ""} audio=${v.audio ? "yes" : "no"} size=${(statSync(file).size / 1048576).toFixed(1)}MB`
   );
 }
 

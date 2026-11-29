@@ -1,6 +1,6 @@
 // ae beats: musical accents (onsets) of an audio layer, in the frames of the comp it sits in.
 import { int, parseArgs, str } from "../args.ts";
-import { decodeMono, loudness, onsets, SR, tempo } from "../audio.ts";
+import { decodeMono, loudness, noveltyOf, onsets, SR, tempo } from "../audio.ts";
 import { readLog, runSnippet } from "../runner.ts";
 import { die, err, isFile, jsstr, out, run } from "../util.ts";
 
@@ -28,7 +28,8 @@ export function analyse(pl: Placement, o: { from?: number; to?: number; minGap?:
   const pre = Math.min(srcFrom, 0.5);
   const x = decodeMono(pl.file, srcFrom - pre, srcDur + pre);
   const toFrame = (t: number) => (pl.start + (srcFrom + t) * pl.stretch) * pl.fps;
-  const hits = onsets(x, { minGap: (o.minGap ?? 3) / pl.fps / pl.stretch, threshold: o.threshold })
+  const nov = noveltyOf(x);
+  const hits = onsets(x, { minGap: (o.minGap ?? 3) / pl.fps / pl.stretch, threshold: o.threshold }, nov)
     .map((h) => ({ frame: Math.round(toFrame(h.t - pre)), strength: h.strength }))
     .filter((h) => h.frame >= from && h.frame < to);
   const max = Math.max(0, ...hits.map((h) => h.strength));
@@ -36,7 +37,7 @@ export function analyse(pl: Placement, o: { from?: number; to?: number; minGap?:
   const body = x.subarray(Math.round(pre * SR));
   const env = o.env ? loudness(body, 1 / pl.fps / pl.stretch).map((db, i) => ({ frame: Math.round(toFrame(i / pl.fps / pl.stretch)), db })) : [];
   // the tempo of the music as it plays in the comp (a stretched layer plays slower)
-  const bpm = tempo(x) / pl.stretch;
+  const bpm = tempo(x, nov) / pl.stretch;
   return { from, to, hits, env, bpm: isNaN(bpm) ? NaN : Math.round(bpm * 10) / 10 };
 }
 

@@ -4,7 +4,7 @@ import path from "node:path";
 import { int, parseArgs, str } from "../args.ts";
 import { WORK } from "../env.ts";
 import { measureInk, makeSheet, probeVideo, rate, readRgba, type Ink } from "../media.ts";
-import { abspath, basenameNoExt, die, isFile, need, out, run } from "../util.ts";
+import { abspath, basenameNoExt, die, isFile, need, out, pool, runAsync } from "../util.ts";
 
 export async function cmdSheet(argv: string[]): Promise<number> {
   const p = parseArgs(argv, "sheet", ["--cols", "--width"]);
@@ -22,8 +22,8 @@ export async function cmdProbe(argv: string[]): Promise<number> {
   const vid = p.pos[p.pos.length - 1];
   if (!vid || !isFile(vid)) die("usage: ae probe video.mp4 [--fps N]");
   const v = probeVideo(vid);
-  const rot = run("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream_side_data=rotation", "-of", "default=nw=1:nk=1", vid]).stdout.split("\n")[0].trim();
-  const aud = run("ffprobe", ["-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_name", "-of", "csv=p=0", vid]).stdout.split("\n")[0].trim();
+  const rot = v.rotation;
+  const aud = v.audioCodec;
   const fmt = (n: number) => (isNaN(n) ? "?" : n.toFixed(3));
   out(`file=${vid}`);
   out(`width=${v.width} height=${v.height}${rot ? " rotation=" + rot : ""}`);
@@ -52,16 +52,16 @@ export async function cmdFrames(argv: string[]): Promise<number> {
   mkdirSync(dir, { recursive: true });
   for (const f of readdirSync(dir)) if (/^cell_.*\.png$/.test(f)) rmSync(path.join(dir, f), { force: true });
   const sheet = abspath(str(p, "--out") || path.join(WORK, "frames", base + "_sheet.png"));
-  const cells: { label: string; file: string }[] = [];
-  for (let i = 0; i < n; i++) {
+  // one ffmpeg per cell, several at once: each seeks and decodes on its own, so they do not wait for each other
+  const cells = Array.from({ length: n }, (_, i) => {
     const t = (from + ((to - from) * (i + 0.5)) / n).toFixed(3);
     const sf = isNaN(fps) ? "?" : String(Math.floor(Number(t) * fps + 0.5));
-    const png = path.join(dir, `cell_${String(i).padStart(3, "0")}.png`);
-    const r = run("ffmpeg", ["-v", "error", "-y", "-ss", t, "-i", vid, "-frames:v", "1", "-vf", `scale=${width}:-2`, "-update", "1", png], { stdio: ["ignore", "inherit", "inherit"] });
-    if (r.status !== 0) die(`ffmpeg failed at t=${t}`);
-    out(`${String(i).padStart(2)}  t=${t}s  srcframe=${sf}`);
-    cells.push({ label: `${i}  ${t}s  f${sf}`, file: png });
-  }
+    return { i, t, sf, label: `${i}  ${t}s  f${sf}`, file: path.join(dir, `cell_${String(i).padStart(3, "0")}.png`) };
+  });
+  const codes = await pool(cells, (c) => runAsync("ffmpeg", ["-v", "error", "-y", "-ss", c.t, "-i", vid, "-frames:v", "1", "-vf", `scale=${width}:-2`, "-update", "1", c.file]));
+  const bad = codes.findIndex((c) => c !== 0);
+  if (bad >= 0) die(`ffmpeg failed at t=${cells[bad].t}`);
+  for (const c of cells) out(`${String(c.i).padStart(2)}  t=${c.t}s  srcframe=${c.sf}`);
   makeSheet(sheet, int(p, "--cols", 4), width, cells);
   out("SHEET " + sheet);
   return 0;
